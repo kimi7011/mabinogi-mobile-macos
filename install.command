@@ -298,9 +298,11 @@ archive_legacy_backups() {
 
 if [ -e "$target_app" ]; then backup_app "$target_app"; fi
 if $keep_network; then
-    current_value="$(/usr/sbin/sysctl -n net.inet.tcp.sendspace)"
-    if ! [[ "$current_value" =~ ^[0-9]+$ ]] || [ "$current_value" -lt 1000000 ]; then
-        echo '既有 TCP 設定不足，不能使用 --keep-network。' >&2; exit 1
+    current_send="$(/usr/sbin/sysctl -n net.inet.tcp.sendspace)"
+    current_recv="$(/usr/sbin/sysctl -n net.inet.tcp.recvspace)"
+    if ! [[ "$current_send" =~ ^[0-9]+$ && "$current_recv" =~ ^[0-9]+$ ]] ||
+       [ "$current_send" -lt 1000000 ] || [ "$current_recv" -lt 1000000 ]; then
+        echo '既有 TCP 收送緩衝區不足，不能使用 --keep-network。' >&2; exit 1
     fi
     echo '保留既有網路設定；本次不新增或修改開機項目。請確保既有設定會在開機後生效。'
 else

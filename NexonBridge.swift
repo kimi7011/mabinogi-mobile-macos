@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -89,11 +90,406 @@ struct NexonBottle {
     var taiwanGameExecutable: URL {
         directory.appendingPathComponent("drive_c/Nexon/Library/MabinogiMobile_TW/appdata/MabinogiMobile.exe")
     }
+    var taiwanToyWebViewHelper: URL {
+        directory.appendingPathComponent(
+            "drive_c/Nexon/Library/MabinogiMobile_TW/appdata/MabinogiMobile_Data/Plugins/x86_64/ToyWebView/cefhelper.exe")
+    }
+    var taiwanVuplexChromiumDirectory: URL {
+        directory.appendingPathComponent(
+            "drive_c/Nexon/Library/MabinogiMobile_TW/appdata/MabinogiMobile_Data/Plugins/x86_64/VuplexWebViewChromium",
+            isDirectory: true)
+    }
+    var taiwanVuplexWebViewExecutable: URL {
+        taiwanVuplexChromiumDirectory.appendingPathComponent("Vuplex WebView.exe")
+    }
+    var taiwanBootConfig: URL {
+        directory.appendingPathComponent(
+            "drive_c/Nexon/Library/MabinogiMobile_TW/appdata/MabinogiMobile_Data/boot.config")
+    }
+    var windowsSystem32: URL {
+        directory.appendingPathComponent("drive_c/windows/system32")
+    }
     var hasTaiwanGame: Bool {
         guard let metadata = try? taiwanGameExecutable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else {
             return false
         }
         return metadata.isRegularFile == true && (metadata.fileSize ?? 0) > 0
+    }
+}
+
+enum BottleBootConfig {
+    /// Official PC client ships mobile-oriented shader chunk limits that stall character loads on Mac.
+    static func recommendedShaderChunks(memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Int {
+        let gib = Int(memoryBytes / 1_073_741_824)
+        if gib >= 30 { return 0 }
+        if gib >= 14 { return 16 }
+        if gib >= 6 { return 8 }
+        return 4
+    }
+
+    static func recommendedJobWorkers(processors: Int = ProcessInfo.processInfo.activeProcessorCount) -> Int {
+        min(8, max(4, processors / 2))
+    }
+
+    static func configurationOptimizing(_ source: String, chunks: Int, workers: Int) -> String {
+        var values: [String: String] = [:]
+        var order: [String] = []
+        for raw in source.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("#") {
+                order.append(line)
+                continue
+            }
+            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(parts[0])
+            let value = parts.count > 1 ? String(parts[1]) : ""
+            if values[key] == nil { order.append(key) }
+            values[key] = value
+        }
+
+        let updates = [
+            "max-chunks-per-shader": "\(chunks)",
+            "job-worker-count": "\(workers)",
+            "gpu-skinning": "1",
+            "gfx-enable-gfx-jobs": "1",
+            "gfx-enable-native-gfx-jobs": "1",
+        ]
+        for (key, value) in updates {
+            if values[key] == nil { order.append(key) }
+            values[key] = value
+        }
+
+        var lines: [String] = []
+        var seen = Set<String>()
+        for item in order {
+            if item.hasPrefix("#") {
+                lines.append(item)
+                continue
+            }
+            guard let value = values[item], !seen.contains(item) else { continue }
+            seen.insert(item)
+            lines.append("\(item)=\(value)")
+        }
+        for (key, value) in updates where !seen.contains(key) {
+            lines.append("\(key)=\(value)")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func apply(to bottle: NexonBottle) throws {
+        let file = bottle.taiwanBootConfig
+        let resource = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard resource.isRegularFile == true, resource.isSymbolicLink != true else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let chunks = recommendedShaderChunks()
+        let workers = recommendedJobWorkers()
+        for _ in 0..<2 {
+            let original = try Data(contentsOf: file)
+            guard let source = String(data: original, encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            let updated = Data(configurationOptimizing(source, chunks: chunks, workers: workers).utf8)
+            guard updated != original else { return }
+            guard FileManager.default.isWritableFile(atPath: file.path) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            guard try Data(contentsOf: file) == original else { continue }
+            try updated.write(to: file, options: .atomic)
+            return
+        }
+        throw CocoaError(.fileWriteUnknown)
+    }
+}
+
+enum BottleVideoClips {
+    /// Official TW CDN for lobby trailers / thumbnails (MMVideoClipDownloader).
+    static let cdnBase = "https://mabinogimigv-tw.dn.nexoncdn.co.kr/Live_TW/Public/VideoClips"
+    private static let downloadingSuffix = ".mp4.downloading"
+    private static let curlPath = "/usr/bin/curl"
+
+    static func videoClipsRoots(in bottle: NexonBottle) -> [URL] {
+        let users = bottle.directory.appendingPathComponent("drive_c/users")
+        guard let accounts = try? FileManager.default.contentsOfDirectory(
+            at: users, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var roots: [URL] = []
+        for account in accounts {
+            let localLow = account.appendingPathComponent("AppData/LocalLow/devCAT")
+            guard let studios = try? FileManager.default.contentsOfDirectory(
+                at: localLow, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+            ) else { continue }
+            for studio in studios {
+                let clips = studio.appendingPathComponent("VideoClips")
+                var isDirectory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: clips.path, isDirectory: &isDirectory),
+                   isDirectory.boolValue {
+                    roots.append(clips)
+                }
+            }
+        }
+        return roots
+    }
+
+    static func finalMP4URL(from downloading: URL) -> URL? {
+        let name = downloading.lastPathComponent
+        guard name.hasSuffix(downloadingSuffix) else { return nil }
+        return downloading.deletingLastPathComponent()
+            .appendingPathComponent(String(name.dropLast(".downloading".count)))
+    }
+
+    static func relativeClipPath(from downloading: URL, root: URL) -> String? {
+        guard let final = finalMP4URL(from: downloading) else { return nil }
+        let rootPath = root.standardizedFileURL.path
+        let finalPath = final.standardizedFileURL.path
+        guard finalPath.hasPrefix(rootPath + "/") || finalPath == rootPath else { return nil }
+        return String(finalPath.dropFirst(rootPath.count + 1))
+    }
+
+    static func cdnURL(forRelativePath relative: String) -> URL? {
+        URL(string: cdnBase + "/" + relative)
+    }
+
+    static func mp4PayloadComplete(at file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size >= 16 else { return false }
+        var offset: UInt64 = 0
+        while offset + 8 <= size {
+            do { try handle.seek(toOffset: offset) } catch { return false }
+            guard let header = try? handle.read(upToCount: 16), header.count >= 8 else { return false }
+            let size32 = header.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
+            let type = String(decoding: header[4..<8], as: UTF8.self)
+            var boxSize = UInt64(size32)
+            var headerLength: UInt64 = 8
+            if size32 == 1 {
+                guard header.count >= 16 else { return false }
+                boxSize = header.subdata(in: 8..<16).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).bigEndian }
+                headerLength = 16
+            } else if size32 == 0 {
+                boxSize = size - offset
+            }
+            guard boxSize >= headerLength, offset + boxSize <= size else { return false }
+            let next = offset + boxSize
+            if type == "mdat" { return next == size }
+            offset = next
+        }
+        return false
+    }
+
+    @discardableResult
+    static func resumeDownload(from remote: URL, to partial: URL) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: curlPath)
+        task.arguments = [
+            "-fsSL", "--retry", "3", "--retry-delay", "1",
+            "-C", "-", "-o", partial.path, remote.absoluteString,
+        ]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            task.waitUntilExit()
+            return task.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    /// Completes stuck `*.mp4.downloading` lobby clips so empty green promo frames can render.
+    @discardableResult
+    static func recoverIncompleteDownloads(in bottle: NexonBottle) -> Int {
+        let fm = FileManager.default
+        var recovered = 0
+        for root in videoClipsRoots(in: bottle) {
+            guard let enumerator = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let file as URL in enumerator {
+                guard file.lastPathComponent.hasSuffix(downloadingSuffix) else { continue }
+                guard let final = finalMP4URL(from: file),
+                      let relative = relativeClipPath(from: file, root: root),
+                      let remote = cdnURL(forRelativePath: relative) else { continue }
+                if fm.fileExists(atPath: final.path), mp4PayloadComplete(at: final) {
+                    try? fm.removeItem(at: file)
+                    continue
+                }
+                if !resumeDownload(from: remote, to: file) { continue }
+                guard mp4PayloadComplete(at: file) else { continue }
+                try? fm.removeItem(at: final)
+                do {
+                    try fm.moveItem(at: file, to: final)
+                    recovered += 1
+                } catch {
+                    continue
+                }
+            }
+        }
+        return recovered
+    }
+}
+
+enum BottleWebView {
+    static let originalName = "cefhelper.mabinogi-original.exe"
+    /// Shared by cefhelper + Vuplex wrappers (`*mabinogi-original.exe`).
+    static let wrapperMarker = "mabinogi-original.exe"
+    /// Stale DXVK/wined3d copies beside CEF break DXMT shared textures with Unity — remove them.
+    static let graphicsProxyNames = ["d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d10.dll", "d3d10core.dll", "d3d12.dll"]
+    private static let maximumWrapperBytes = 256 * 1024
+
+    static func wrapperURL() -> URL? {
+        let fm = FileManager.default
+        let bundled = Bundle.main.url(forResource: "cefhelper-wrapper", withExtension: "pe")
+        if let bundled, fm.isReadableFile(atPath: bundled.path) { return bundled }
+        let beside = URL(fileURLWithPath: CommandLine.arguments[0])
+            .deletingLastPathComponent()
+            .appendingPathComponent("cefhelper-wrapper.pe")
+        if fm.isReadableFile(atPath: beside.path) { return beside }
+        let support = URL(fileURLWithPath: #file)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Support/cefhelper-wrapper.pe")
+        return fm.isReadableFile(atPath: support.path) ? support : nil
+    }
+
+    static func dxvkWindowsDirectory(wine: URL) -> URL {
+        wine.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("lib/dxvk/x86_64-windows", isDirectory: true)
+    }
+
+    static func isInstalledWrapper(at helper: URL) -> Bool {
+        guard let data = try? Data(contentsOf: helper, options: [.mappedIfSafe]),
+              data.count <= maximumWrapperBytes,
+              String(decoding: data, as: UTF8.self).contains(wrapperMarker)
+                || data.range(of: Data(wrapperMarker.utf8)) != nil else {
+            return false
+        }
+        return true
+    }
+
+    static func removeGraphicsProxies(from directory: URL) throws {
+        let fm = FileManager.default
+        for name in graphicsProxyNames {
+            let target = directory.appendingPathComponent(name)
+            guard fm.isReadableFile(atPath: target.path) else { continue }
+            try fm.removeItem(at: target)
+        }
+    }
+
+    static func installDllOverrides(into bottle: NexonBottle) throws {
+        let file = bottle.directory.appendingPathComponent("user.reg")
+        guard FileManager.default.isReadableFile(atPath: file.path) else { return }
+        var text = try String(contentsOf: file, encoding: .utf8)
+        let timestamp = String(Int(Date().timeIntervalSince1970))
+        var changed = false
+        // Route http(s) ShellExecute through macOS `open` so TOY inpay can
+        // fall back to Safari/Chrome when the in-game CEF surface stays blank.
+        let browserSection = "[Software\\\\Wine\\\\WineBrowser]"
+        if !text.contains(browserSection) {
+            let block = """
+
+            \(browserSection) \(timestamp)
+            "Browsers"="open,/usr/bin/open,safari,firefox,chrome,chromium,mozilla"
+
+            """
+            if !text.hasSuffix("\n") { text += "\n" }
+            text += block
+            changed = true
+        }
+        if changed {
+            try text.write(to: file, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Game ships `Vuplex WebView.vuplex` but the plugin looks for `Vuplex WebView.exe`.
+    static func ensureVuplexExecutable(in bottle: NexonBottle, wine: URL? = nil) throws {
+        let dir = bottle.taiwanVuplexChromiumDirectory
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: dir.path, isDirectory: &isDirectory), isDirectory.boolValue else { return }
+        let exe = bottle.taiwanVuplexWebViewExecutable
+        let vuplex = dir.appendingPathComponent("Vuplex WebView.vuplex")
+        let original = dir.appendingPathComponent("Vuplex WebView.mabinogi-original.exe")
+        if !fm.isReadableFile(atPath: exe.path), fm.isReadableFile(atPath: vuplex.path) {
+            try fm.copyItem(at: vuplex, to: exe)
+        }
+        try removeGraphicsProxies(from: dir)
+        guard let wrapper64 = Bundle.main.url(forResource: "vuplex-wrapper", withExtension: "pe")
+                ?? {
+                    let support = URL(fileURLWithPath: #file)
+                        .deletingLastPathComponent()
+                        .appendingPathComponent("Support/vuplex-wrapper.pe")
+                    return fm.isReadableFile(atPath: support.path) ? support : nil
+                }()
+        else { return }
+        let wrapperPayload = try Data(contentsOf: wrapper64)
+        let exeMeta = try? exe.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard exeMeta?.isRegularFile == true, exeMeta?.isSymbolicLink != true else { return }
+        let originalMeta = try? original.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if originalMeta?.isRegularFile == true {
+            if isInstalledWrapper(at: exe),
+               let installed = try? Data(contentsOf: exe), installed == wrapperPayload {
+                return
+            }
+            try fm.removeItem(at: exe)
+            try wrapperPayload.write(to: exe, options: .atomic)
+            return
+        }
+        if isInstalledWrapper(at: exe),
+           let installed = try? Data(contentsOf: exe), installed == wrapperPayload {
+            return
+        }
+        // Prefer preserving .vuplex as pristine; move current .exe aside.
+        try fm.moveItem(at: exe, to: original)
+        do {
+            try wrapperPayload.write(to: exe, options: .atomic)
+        } catch {
+            try? fm.moveItem(at: original, to: exe)
+            throw error
+        }
+    }
+
+    static func apply(to bottle: NexonBottle, wine: URL? = nil) throws {
+        try ensureVuplexExecutable(in: bottle, wine: wine)
+        guard let wrapperSource = wrapperURL() else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let helper = bottle.taiwanToyWebViewHelper
+        let toyDir = helper.deletingLastPathComponent()
+        let original = toyDir.appendingPathComponent(originalName)
+        let files = FileManager.default
+        let helperMeta = try helper.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard helperMeta.isRegularFile == true, helperMeta.isSymbolicLink != true else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        try removeGraphicsProxies(from: toyDir)
+        try installDllOverrides(into: bottle)
+        let wrapperPayload = try Data(contentsOf: wrapperSource)
+        let originalMeta = try? original.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if originalMeta?.isRegularFile == true {
+            guard originalMeta?.isSymbolicLink != true else { throw CocoaError(.fileWriteInvalidFileName) }
+            if isInstalledWrapper(at: helper),
+               let installed = try? Data(contentsOf: helper), installed == wrapperPayload {
+                return
+            }
+            // Game update restored cefhelper.exe, or wrapper binary changed.
+            try files.removeItem(at: helper)
+            try wrapperPayload.write(to: helper, options: .atomic)
+            return
+        }
+        if isInstalledWrapper(at: helper),
+           let installed = try? Data(contentsOf: helper), installed == wrapperPayload {
+            return
+        }
+        try files.moveItem(at: helper, to: original)
+        do {
+            try wrapperPayload.write(to: helper, options: .atomic)
+        } catch {
+            try? files.moveItem(at: original, to: helper)
+            throw error
+        }
     }
 }
 
@@ -176,6 +572,252 @@ enum BottleGraphics {
             return
         }
         throw CocoaError(.fileWriteUnknown)
+    }
+}
+
+enum BottleMediaFoundation {
+    /// Wine 11.0 mfplat/mfreadwrite with shareable DXGI textures so Unity VideoPlayer
+    /// frames appear under DXMT (otherwise GetSharedHandle is null → empty lobby trailer).
+    private static let dllNames = ["mfplat", "mfreadwrite"]
+    private static let resourceSuffix = "-shared.dll"
+    private static let backupSuffix = ".mabinogi-original.dll"
+    private static let overrideValue = "mfplat,mfreadwrite=n"
+
+    static func bundledDLL(named name: String) -> URL? {
+        let fileName = name + resourceSuffix
+        let fm = FileManager.default
+        if let bundled = Bundle.main.url(forResource: name + "-shared", withExtension: "dll"),
+           fm.isReadableFile(atPath: bundled.path) {
+            return bundled
+        }
+        let beside = URL(fileURLWithPath: CommandLine.arguments[0])
+            .deletingLastPathComponent()
+            .appendingPathComponent(fileName)
+        if fm.isReadableFile(atPath: beside.path) { return beside }
+        let support = URL(fileURLWithPath: #file)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Support/\(fileName)")
+        return fm.isReadableFile(atPath: support.path) ? support : nil
+    }
+
+    static func isPatchedDLL(at file: URL, expected: URL) -> Bool {
+        guard let installed = try? Data(contentsOf: file, options: [.mappedIfSafe]),
+              let source = try? Data(contentsOf: expected, options: [.mappedIfSafe]) else {
+            return false
+        }
+        return installed == source
+    }
+
+    private static let overrideSetting = try! NSRegularExpression(
+        pattern: #"^([ \t]*)(?:"WINEDLLOVERRIDES"|WINEDLLOVERRIDES)[ \t]*=[ \t]*(?:"(?:[^"\\]|\\.)*"([ \t]*;.*)?[ \t]*|.*)$"#,
+        options: .caseInsensitive
+    )
+    private static let sectionHeader = try! NSRegularExpression(pattern: #"^\[(.*)\][ \t]*(?:;[^\]]*)?$"#)
+
+    static func wineBuiltinDirectory(wine: URL) -> URL {
+        wine.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("lib/wine/x86_64-windows", isDirectory: true)
+    }
+
+    static func installPatchedDLLs(into directory: URL) throws {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        for name in dllNames {
+            guard let bundled = bundledDLL(named: name) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let target = directory.appendingPathComponent("\(name).dll")
+            let backup = directory.appendingPathComponent("\(name)\(backupSuffix)")
+            if isPatchedDLL(at: target, expected: bundled) { continue }
+            if fm.fileExists(atPath: target.path), !fm.fileExists(atPath: backup.path) {
+                try fm.copyItem(at: target, to: backup)
+            }
+            try Data(contentsOf: bundled).write(to: target, options: .atomic)
+        }
+    }
+
+    static func configurationEnablingOverrides(_ source: String) -> String {
+        var inEnvironment = false
+        var environmentEnd: String.Index?
+        var found = false
+        var edits: [(range: NSRange, value: String)] = []
+        let wanted = #""WINEDLLOVERRIDES" = "\#(overrideValue)""#
+        source.enumerateSubstrings(in: source.startIndex..<source.endIndex, options: .byLines) { text, range, lineRange, _ in
+            guard let text else { return }
+            let line = text.trimmingCharacters(in: .whitespaces)
+            if let header = sectionHeader.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
+                inEnvironment = (line as NSString).substring(with: header.range(at: 1)).lowercased() == "environmentvariables"
+            }
+            guard inEnvironment else { return }
+            environmentEnd = lineRange.upperBound
+            guard let entry = overrideSetting.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return }
+            found = true
+            let original = text as NSString
+            let comment = entry.range(at: 2)
+            let value = original.substring(with: entry.range(at: 1)) + wanted +
+                (comment.location == NSNotFound ? "" : original.substring(with: comment))
+            if value != text { edits.append((NSRange(range, in: source), value)) }
+        }
+        if found {
+            guard !edits.isEmpty else { return source }
+            let updated = NSMutableString(string: source)
+            for edit in edits.reversed() { updated.replaceCharacters(in: edit.range, with: edit.value) }
+            return updated as String
+        }
+        let newline = source.contains("\r\n") ? "\r\n" : "\n"
+        let insertion = environmentEnd ?? source.endIndex
+        let before = source[..<insertion]
+        let separator = before.isEmpty || before.utf8.last == 10 ? "" : newline
+        let header = environmentEnd == nil ? "[EnvironmentVariables]" + newline : ""
+        return before + separator + header + wanted + newline + source[insertion...]
+    }
+
+    static func applyBottleOverrides(to bottle: NexonBottle) throws {
+        let file = bottle.directory.appendingPathComponent("cxbottle.conf")
+        let resource = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard resource.isRegularFile == true, resource.isSymbolicLink != true else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        for _ in 0..<2 {
+            let original = try Data(contentsOf: file)
+            guard let source = String(data: original, encoding: .utf8) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            let updated = Data(configurationEnablingOverrides(source).utf8)
+            guard updated != original else { return }
+            guard FileManager.default.isWritableFile(atPath: file.path) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            guard try Data(contentsOf: file) == original else { continue }
+            try updated.write(to: file, options: .atomic)
+            return
+        }
+        throw CocoaError(.fileWriteUnknown)
+    }
+
+    static func apply(to bottle: NexonBottle, wine: URL?) throws {
+        try installPatchedDLLs(into: bottle.windowsSystem32)
+        // CrossOver loads builtin MF from its app lib, not bottle system32 — patch that too.
+        if let wine {
+            let builtins = wineBuiltinDirectory(wine: wine)
+            if FileManager.default.fileExists(atPath: builtins.path) {
+                try installPatchedDLLs(into: builtins)
+            }
+        }
+        try applyBottleOverrides(to: bottle)
+    }
+
+    static func mergingOverrides(_ existing: String?) -> String {
+        guard let existing, !existing.isEmpty else { return overrideValue }
+        if existing.contains("mfplat") || existing.contains("mfreadwrite") {
+            return existing
+        }
+        return existing + ";" + overrideValue
+    }
+}
+
+enum BottleProcessMemory {
+    /// Wine's K32GetProcessMemoryInfo never writes PROCESS_MEMORY_COUNTERS_EX.PrivateUsage, which Unity
+    /// reads as "System Used Memory". The leftover stack value makes the game report critical memory
+    /// pressure and stop promoting nearby players beyond floating names. The patch stores WorkingSetSize
+    /// there when cb >= 0x50.
+    static let backupName = "kernelbase.mabinogi-original.dll"
+    private static let original: [UInt8?] = [
+        0x48, 0x8d, 0xa4, 0x24, 0x00, 0x00, 0x00, 0x00, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00,
+        0x41, 0x83, 0xf8, 0x47, 0x48, 0x89, 0xd3, 0x77, 0x1f, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00,
+        0x00, 0x00, 0xc7, 0x40, 0x68, 0x7a, 0x00, 0x00, 0x00, 0x31, 0xc0, 0x48, 0x81, 0xc4, 0x90, 0x00,
+        0x00, 0x00, 0x5b, 0xc3, 0x0f, 0x1f, 0x40, 0x00, 0x4c, 0x8d, 0x44, 0x24, 0x30, 0x41, 0xb9, 0x58,
+        0x00, 0x00, 0x00, 0xba, 0x03, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00,
+        0x00, 0xff, 0x15, nil, nil, nil, nil, 0x85, 0xc0, 0x75, 0x45, 0x8b, 0x44, 0x24, 0x40, 0xc7,
+        0x03, 0x48, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x48, 0xf3, 0x0f, 0x6f, 0x4c, 0x24,
+        0x58, 0xf3, 0x0f, 0x6f, 0x54, 0x24, 0x68, 0x0f, 0x11, 0x43, 0x08, 0xf3, 0x0f, 0x6f, 0x5c, 0x24,
+        0x78, 0x89, 0x43, 0x04, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x11, 0x4b, 0x18,
+    ]
+    // mov [rsp+0x10], r8d (save cb in its home slot); nop
+    private static let savedSize: [UInt8] = [0x44, 0x89, 0x44, 0x24, 0x10, 0x0f, 0x1f, 0x00]
+    private static let successOffset = 0x84
+    private static let resumeOffset = 0x89
+    private static let caveSize = 29
+
+    private static var patchedPattern: [UInt8?] {
+        var pattern = original
+        pattern.replaceSubrange(0..<savedSize.count, with: savedSize.map { Optional($0) })
+        pattern.replaceSubrange(successOffset..<resumeOffset, with: [0xe9, nil, nil, nil, nil])
+        return pattern
+    }
+
+    private static func offsets(of pattern: [UInt8?], in bytes: [UInt8]) -> [Int] {
+        guard let first = pattern.first ?? nil, bytes.count >= pattern.count else { return [] }
+        var result: [Int] = []
+        for start in 0...(bytes.count - pattern.count) where bytes[start] == first {
+            if pattern.indices.allSatisfy({ pattern[$0] == nil || bytes[start + $0] == pattern[$0] }) {
+                result.append(start)
+            }
+        }
+        return result
+    }
+
+    private static func rel32(from next: Int, to target: Int) -> [UInt8] {
+        withUnsafeBytes(of: Int32(target - next).littleEndian, Array.init)
+    }
+
+    static func isPatched(_ image: Data) -> Bool {
+        offsets(of: patchedPattern, in: [UInt8](image)).count == 1
+    }
+
+    /// Returns nil when the image is already patched or is not the known CrossOver kernelbase build.
+    static func patchedImage(_ image: Data) -> Data? {
+        var bytes = [UInt8](image)
+        let matches = offsets(of: original, in: bytes)
+        guard matches.count == 1, let start = matches.first else { return nil }
+        // Unused int3 padding between functions, outside any .pdata range.
+        var cave = (start + original.count + 15) & ~15
+        let searchEnd = min(bytes.count - caveSize, start + 0x400)
+        while cave <= searchEnd, !bytes[cave..<(cave + caveSize)].allSatisfy({ $0 == 0xcc }) { cave += 16 }
+        guard cave <= searchEnd else { return nil }
+        let stub: [UInt8] = [
+            0x83, 0xbc, 0x24, 0xa8, 0x00, 0x00, 0x00, 0x4f, // cmp dword [rsp+0xa8], 0x4f
+            0x76, 0x09,                                     // jbe set_result
+            0x48, 0x8b, 0x44, 0x24, 0x50,                   // mov rax, [rsp+0x50] (WorkingSetSize)
+            0x48, 0x89, 0x43, 0x48,                         // mov [rbx+0x48], rax (PrivateUsage)
+            0xb8, 0x01, 0x00, 0x00, 0x00,                   // set_result: mov eax, 1
+            0xe9,
+        ] + rel32(from: cave + caveSize, to: start + resumeOffset)
+        bytes.replaceSubrange(start..<(start + savedSize.count), with: savedSize)
+        bytes.replaceSubrange((start + successOffset)..<(start + resumeOffset),
+                              with: [0xe9] + rel32(from: start + resumeOffset, to: cave))
+        bytes.replaceSubrange(cave..<(cave + caveSize), with: stub)
+        return Data(bytes)
+    }
+
+    /// Returns true when the file is patched after this call.
+    @discardableResult
+    static func patchKernelBase(in directory: URL) throws -> Bool {
+        let fm = FileManager.default
+        let target = directory.appendingPathComponent("kernelbase.dll")
+        guard fm.fileExists(atPath: target.path) else { return false }
+        let image = try Data(contentsOf: target)
+        if isPatched(image) { return true }
+        guard let patched = patchedImage(image) else { return false }
+        let backup = directory.appendingPathComponent(backupName)
+        if !fm.fileExists(atPath: backup.path) {
+            try fm.copyItem(at: target, to: backup)
+        }
+        try patched.write(to: target, options: .atomic)
+        return true
+    }
+
+    static func apply(to bottle: NexonBottle, wine: URL?) throws {
+        try patchKernelBase(in: bottle.windowsSystem32)
+        if let wine {
+            let builtins = BottleMediaFoundation.wineBuiltinDirectory(wine: wine)
+            if FileManager.default.fileExists(atPath: builtins.path) {
+                try patchKernelBase(in: builtins)
+            }
+        }
     }
 }
 
@@ -269,17 +911,53 @@ enum Launcher {
         try BottleGraphics.applyDXMT(to: bottle)
     }
 
-    static func environment(bottle: NexonBottle, inherited: [String: String]) -> [String: String] {
+    static func configureWebView(wine: URL, bottle: NexonBottle, url: String) throws {
+        guard isTaiwanGameURL(url), bottle.hasTaiwanGame else { return }
+        let helper = bottle.taiwanToyWebViewHelper
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: helper.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else { return }
+        try BottleWebView.apply(to: bottle, wine: wine)
+    }
+
+    static func configureBootConfig(bottle: NexonBottle, url: String) throws {
+        guard isTaiwanGameURL(url), bottle.hasTaiwanGame else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: bottle.taiwanBootConfig.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else { return }
+        try BottleBootConfig.apply(to: bottle)
+    }
+
+    static func configureVideoClips(bottle: NexonBottle, url: String) {
+        guard isTaiwanGameURL(url) else { return }
+        _ = BottleVideoClips.recoverIncompleteDownloads(in: bottle)
+    }
+
+    static func configureMediaFoundation(wine: URL, bottle: NexonBottle, url: String) throws {
+        guard isTaiwanGameURL(url) else { return }
+        try BottleMediaFoundation.apply(to: bottle, wine: wine)
+    }
+
+    static func configureProcessMemory(wine: URL, bottle: NexonBottle, url: String) throws {
+        guard isTaiwanGameURL(url) else { return }
+        try BottleProcessMemory.apply(to: bottle, wine: wine)
+    }
+
+    static func environment(bottle: NexonBottle, inherited: [String: String], taiwanVideoFix: Bool = false) -> [String: String] {
         var environment = inherited
         environment["CX_BOTTLE_PATH"] = bottle.root.path
         environment.removeValue(forKey: "CX_INITIALIZED")
+        if taiwanVideoFix {
+            environment["WINEDLLOVERRIDES"] =
+                BottleMediaFoundation.mergingOverrides(environment["WINEDLLOVERRIDES"])
+        }
         return environment
     }
 
-    static func tcpBuffer() -> Int? {
+    static func tcpBuffer(_ key: String) -> Int? {
         let task = Process(), pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
-        task.arguments = ["-n", "net.inet.tcp.sendspace"]
+        task.arguments = ["-n", key]
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
         do {
@@ -289,6 +967,334 @@ enum Launcher {
             guard task.terminationStatus == 0 else { return nil }
             return Int(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
         } catch { return nil }
+    }
+
+    static func tcpBuffersSufficient() -> Bool {
+        (tcpBuffer("net.inet.tcp.sendspace") ?? 0) >= 1_000_000 &&
+        (tcpBuffer("net.inet.tcp.recvspace") ?? 0) >= 1_000_000
+    }
+
+    static func appleScriptLiteral(_ value: String) -> String {
+        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    static func networkInstallScript(_ script: URL) -> String {
+        "do shell script \"/bin/bash \" & quoted form of \(appleScriptLiteral(script.path)) & \" install\" with administrator privileges"
+    }
+}
+
+enum HTTPDownload {
+    enum Failure: LocalizedError {
+        case failed
+        var errorDescription: String? { "下載失敗，請確認網路連線後再試一次。" }
+    }
+
+    /// Downloads to a private temporary file. URLSession downloads carry no quarantine attribute.
+    static func file(_ url: URL, maximumBytes: Int, timeout: TimeInterval) throws -> URL {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.httpAdditionalHeaders = ["User-Agent": "MabinogiMobileMac"]
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<URL, Error> = .failure(Failure.failed)
+        session.downloadTask(with: url) { location, response, error in
+            defer { done.signal() }
+            guard error == nil, let location, (response as? HTTPURLResponse)?.statusCode == 200,
+                  let size = (try? location.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                  (1...maximumBytes).contains(size) else { return }
+            let kept = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mabinogi-\(UUID().uuidString)-\(url.lastPathComponent)")
+            result = Result { try FileManager.default.moveItem(at: location, to: kept); return kept }
+        }.resume()
+        done.wait()
+        return try result.get()
+    }
+
+    static func run(_ tool: String, _ arguments: [String]) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: tool)
+        task.arguments = arguments
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return false }
+        task.waitUntilExit()
+        return task.terminationStatus == 0
+    }
+}
+
+enum AppRelease {
+    static let repository = "kimi7011/mabinogi-mobile-macos"
+    static let appName = "瑪奇 Mobile 啟動.app"
+    static let diskImageName = "MabinogiMobileMac.dmg"
+    static let checksumName = "SHA256SUMS.txt"
+    static let latestAPI = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+    static let latestPage = URL(string: "https://github.com/\(repository)/releases/latest")!
+    private static let downloadPrefix = "https://github.com/\(repository)/releases/download/"
+
+    struct Release: Equatable {
+        let version: String
+        let notes: String
+        let diskImage: URL
+        let checksums: URL
+    }
+
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    static func versionComponents(_ value: String) -> [Int]? {
+        let trimmed = value.hasPrefix("v") ? String(value.dropFirst()) : value
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) }) else { return nil }
+        let numbers = parts.compactMap { Int($0) }
+        return numbers.count == parts.count ? numbers : nil
+    }
+
+    static func isNewer(_ candidate: String, than current: String) -> Bool {
+        guard let new = versionComponents(candidate), let old = versionComponents(current) else { return false }
+        for index in 0..<max(new.count, old.count) {
+            let lhs = index < new.count ? new[index] : 0, rhs = index < old.count ? old[index] : 0
+            if lhs != rhs { return lhs > rhs }
+        }
+        return false
+    }
+
+    static func parse(_ data: Data) -> Release? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["draft"] as? Bool != true, json["prerelease"] as? Bool != true,
+              let tag = json["tag_name"] as? String, versionComponents(tag) != nil,
+              let assets = json["assets"] as? [[String: Any]] else { return nil }
+        func asset(_ name: String) -> URL? {
+            guard let link = assets.first(where: { $0["name"] as? String == name })?["browser_download_url"] as? String,
+                  link.hasPrefix(downloadPrefix), link.hasSuffix("/" + name) else { return nil }
+            return URL(string: link)
+        }
+        guard let diskImage = asset(diskImageName), let checksums = asset(checksumName) else { return nil }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        return Release(version: version, notes: json["body"] as? String ?? "", diskImage: diskImage, checksums: checksums)
+    }
+
+    static func expectedDigest(in checksums: String, for name: String) -> String? {
+        for line in checksums.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: " ", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard fields.count == 2 else { continue }
+            let file = fields[1].hasPrefix("*") ? String(fields[1].dropFirst()) : fields[1]
+            if file == name, fields[0].count == 64, fields[0].allSatisfy(\.isHexDigit) { return fields[0].lowercased() }
+        }
+        return nil
+    }
+
+    static func sha256(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func latest(timeout: TimeInterval) -> Release? {
+        var request = URLRequest(url: latestAPI, timeoutInterval: timeout)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("MabinogiMobileMac", forHTTPHeaderField: "User-Agent")
+        let done = DispatchSemaphore(value: 0)
+        var release: Release?
+        URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, _ in
+            defer { done.signal() }
+            guard (response as? HTTPURLResponse)?.statusCode == 200, let data, data.count <= 1 << 20 else { return }
+            release = parse(data)
+        }.resume()
+        done.wait()
+        return release
+    }
+}
+
+enum AppUpdateInstaller {
+    enum Failure: LocalizedError {
+        case notWritable, checksum, image, swap
+        var errorDescription: String? {
+            switch self {
+            case .notWritable: return "目前 App 所在的資料夾無法寫入。"
+            case .checksum: return "下載的安裝檔與 GitHub 公布的 SHA-256 不符，已停止更新。"
+            case .image: return "新版安裝檔無法開啟或驗證失敗。"
+            case .swap: return "無法替換目前的 App，已保留原本版本。"
+            }
+        }
+    }
+
+    static let stagingPrefix = ".mabinogi-update."
+
+    static func isReleaseApp(_ app: URL, version: String) -> Bool {
+        guard let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+              info["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
+              info["CFBundleShortVersionString"] as? String == version else { return false }
+        return HTTPDownload.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+    }
+
+    /// Replaces `bundle` with the verified release; the previous App stays in a staging folder until next launch.
+    static func install(_ release: AppRelease.Release, over bundle: URL) throws {
+        let fm = FileManager.default
+        let parent = bundle.deletingLastPathComponent()
+        guard fm.isWritableFile(atPath: parent.path), fm.isWritableFile(atPath: bundle.path) else { throw Failure.notWritable }
+        let checksumFile = try HTTPDownload.file(release.checksums, maximumBytes: 65_536, timeout: 20)
+        defer { try? fm.removeItem(at: checksumFile) }
+        guard let expected = AppRelease.expectedDigest(
+            in: String(decoding: try Data(contentsOf: checksumFile), as: UTF8.self), for: AppRelease.diskImageName) else {
+            throw Failure.checksum
+        }
+        let image = try HTTPDownload.file(release.diskImage, maximumBytes: 200 << 20, timeout: 60)
+        defer { try? fm.removeItem(at: image) }
+        guard try AppRelease.sha256(of: image) == expected else { throw Failure.checksum }
+
+        let staging = parent.appendingPathComponent(stagingPrefix + UUID().uuidString, isDirectory: true)
+        let mount = fm.temporaryDirectory.appendingPathComponent("mabinogi-mount-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        try fm.createDirectory(at: mount, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: mount) }
+        guard HTTPDownload.run("/usr/bin/hdiutil",
+                               ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path, image.path]) else {
+            try? fm.removeItem(at: staging)
+            throw Failure.image
+        }
+        let source = mount.appendingPathComponent(AppRelease.appName)
+        let staged = staging.appendingPathComponent(bundle.lastPathComponent)
+        let copied = isReleaseApp(source, version: release.version) &&
+            HTTPDownload.run("/usr/bin/ditto", [source.path, staged.path])
+        _ = HTTPDownload.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+        guard copied, isReleaseApp(staged, version: release.version) else {
+            try? fm.removeItem(at: staging)
+            throw Failure.image
+        }
+        DispatchQueue.main.sync { _ = OfficialIcon.applyCached(to: staged) }
+        let previous = staging.appendingPathComponent("previous.app")
+        do { try fm.moveItem(at: bundle, to: previous) } catch { throw Failure.swap }
+        do { try fm.moveItem(at: staged, to: bundle) } catch {
+            try? fm.moveItem(at: previous, to: bundle)
+            throw Failure.swap
+        }
+    }
+
+    static func removeLeftovers(beside bundle: URL) {
+        let parent = bundle.deletingLastPathComponent()
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? []
+        for name in items where name.hasPrefix(stagingPrefix) {
+            try? FileManager.default.removeItem(at: parent.appendingPathComponent(name))
+        }
+    }
+}
+
+enum AppLocation {
+    static let userApplications = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Applications", isDirectory: true)
+
+    /// Opened straight from the DMG or from a Gatekeeper App Translocation mirror.
+    static func isTemporary(_ bundle: URL) -> Bool {
+        if bundle.path.contains("/AppTranslocation/") { return true }
+        return (try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
+    }
+
+    static func isOwnApp(_ app: URL) -> Bool {
+        NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String ==
+            Bundle.main.bundleIdentifier
+    }
+
+    static func install(from bundle: URL) throws -> URL {
+        let fm = FileManager.default
+        let system = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let directory = fm.isWritableFile(atPath: system.path) ? system : userApplications
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let target = directory.appendingPathComponent(AppRelease.appName)
+        if fm.fileExists(atPath: target.path) {
+            guard isOwnApp(target) else { throw CocoaError(.fileWriteFileExists) }
+            try fm.trashItem(at: target, resultingItemURL: nil)
+        }
+        guard HTTPDownload.run("/usr/bin/ditto", [bundle.path, target.path]) else { throw CocoaError(.fileWriteUnknown) }
+        // The user already approved this copy in Gatekeeper; the installed copy must not be translocated again.
+        _ = HTTPDownload.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", target.path])
+        return target
+    }
+
+    /// ZIP and Homebrew releases installed into ~/Applications; keep a single launcher once the DMG copy runs.
+    static func retireUserCopy(current bundle: URL) {
+        let old = userApplications.appendingPathComponent(AppRelease.appName)
+        guard bundle.path.hasPrefix("/Applications/"), old.standardizedFileURL != bundle.standardizedFileURL,
+              FileManager.default.fileExists(atPath: old.path), isOwnApp(old) else { return }
+        _ = HTTPDownload.run(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            ["-u", old.path])
+        try? FileManager.default.trashItem(at: old, resultingItemURL: nil)
+    }
+}
+
+enum OfficialIcon {
+    static let lookup = URL(string: "https://itunes.apple.com/lookup?id=6759030432&country=tw")!
+    private static let artworkPattern = try! NSRegularExpression(
+        pattern: #"^https://is[0-9]+-ssl\.mzstatic\.com/image/thumb/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)+[0-9]{2,4}x[0-9]{2,4}bb\.(jpg|jpeg|png|webp)$"#)
+
+    static var cache: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/MabinogiMobileMac/MabinogiOfficial.icns")
+    }
+
+    static func hasIcon(_ bundle: URL) -> Bool {
+        NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))?["CFBundleIconFile"] != nil ||
+            FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Icon\r").path)
+    }
+
+    @discardableResult
+    static func applyCached(to bundle: URL) -> Bool {
+        if hasIcon(bundle) { return true }
+        guard let image = NSImage(contentsOf: cache) else { return false }
+        return NSWorkspace.shared.setIcon(image, forFile: bundle.path, options: [])
+    }
+
+    static func artworkURL(from data: Data) -> URL? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = (json["results"] as? [[String: Any]])?.first,
+              result["trackId"] as? Int == 6759030432, result["bundleId"] as? String == "com.nexon.devcat.mm.tw",
+              let artwork = result["artworkUrl512"] as? String,
+              artworkPattern.firstMatch(in: artwork, range: NSRange(artwork.startIndex..., in: artwork)) != nil else {
+            return nil
+        }
+        return URL(string: artwork)
+    }
+
+    /// The App Store artwork is fetched on the user's Mac instead of being redistributed in the DMG.
+    static func ensure(for bundle: URL) {
+        guard !hasIcon(bundle) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            if !FileManager.default.fileExists(atPath: cache.path) { try? download() }
+            DispatchQueue.main.async { applyCached(to: bundle) }
+        }
+    }
+
+    private static func download() throws {
+        let fm = FileManager.default
+        let lookupFile = try HTTPDownload.file(lookup, maximumBytes: 1 << 20, timeout: 15)
+        defer { try? fm.removeItem(at: lookupFile) }
+        guard let artwork = artworkURL(from: try Data(contentsOf: lookupFile)) else { throw HTTPDownload.Failure.failed }
+        let large = artwork.deletingLastPathComponent().appendingPathComponent("1024x1024bb.png")
+        let work = fm.temporaryDirectory.appendingPathComponent("mabinogi-icon-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: work) }
+        var lastError: Error = HTTPDownload.Failure.failed
+        for source in [large, artwork] {
+            do {
+                let image = try HTTPDownload.file(source, maximumBytes: 4 << 20, timeout: 20)
+                defer { try? fm.removeItem(at: image) }
+                let iconset = work.appendingPathComponent(UUID().uuidString + ".iconset", isDirectory: true)
+                try AppIcon.makeIconset(from: image, at: iconset)
+                try fm.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let output = work.appendingPathComponent("MabinogiOfficial.icns")
+                guard HTTPDownload.run("/usr/bin/iconutil", ["-c", "icns", "-o", output.path, iconset.path]) else {
+                    throw AppIcon.RenderError.cannotRender
+                }
+                try? fm.removeItem(at: cache)
+                try fm.moveItem(at: output, to: cache)
+                return
+            } catch { lastError = error }
+        }
+        throw lastError
     }
 }
 
@@ -311,10 +1317,156 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let bundle = Bundle.main.bundleURL
+        if !AppLocation.isTemporary(bundle) {
+            AppUpdateInstaller.removeLeftovers(beside: bundle)
+            AppLocation.retireUserCopy(current: bundle)
+            OfficialIcon.ensure(for: bundle)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, !self.receivedURL else { return }
-            self.launch(Launcher.gameURL)
+            guard !self.moveIntoApplicationsIfNeeded() else { return }
+            self.checkForUpdate { self.launch(Launcher.gameURL) }
         }
+    }
+
+    /// Returns true when this copy hands over to the installed one and quits.
+    private func moveIntoApplicationsIfNeeded() -> Bool {
+        let bundle = Bundle.main.bundleURL
+        guard AppLocation.isTemporary(bundle), !CommandLine.arguments.contains("--keep-handler") else { return false }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "把「瑪奇 Mobile 啟動」安裝到應用程式資料夾"
+        alert.informativeText = "目前是直接從安裝映像檔（DMG）開啟。安裝到「應用程式」後才能保存設定並自動更新。若已有舊版，會先移到垃圾桶。"
+        alert.addButton(withTitle: "安裝並開啟")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { NSApp.terminate(nil); return true }
+        do {
+            let installed = try AppLocation.install(from: bundle)
+            relaunch(installed)
+        } catch {
+            fail("無法安裝到應用程式資料夾", "請把 DMG 視窗裡的「瑪奇 Mobile 啟動」拖到「應用程式」資料夾，再從那裡開啟。\n\n\(error.localizedDescription)")
+        }
+        return true
+    }
+
+    private func relaunch(_ app: URL) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: app, configuration: configuration) { _, error in
+            DispatchQueue.main.async {
+                if error != nil { NSWorkspace.shared.activateFileViewerSelecting([app]) }
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func checkForUpdate(_ proceed: @escaping () -> Void) {
+        let defaults = UserDefaults.standard
+        let bundle = Bundle.main.bundleURL
+        if CommandLine.arguments.contains("--keep-handler") || CommandLine.arguments.contains("--no-update-check") ||
+            AppLocation.isTemporary(bundle) {
+            proceed()
+            return
+        }
+        if let last = defaults.object(forKey: "LastUpdateCheck") as? Date, Date().timeIntervalSince(last) < 3600 {
+            proceed()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let release = AppRelease.latest(timeout: 5)
+            DispatchQueue.main.async {
+                if release != nil { defaults.set(Date(), forKey: "LastUpdateCheck") }
+                guard let release, AppRelease.isNewer(release.version, than: AppRelease.currentVersion),
+                      defaults.string(forKey: "SkippedUpdateVersion") != release.version else {
+                    proceed()
+                    return
+                }
+                self.offerUpdate(release, proceed: proceed)
+            }
+        }
+    }
+
+    private func offerUpdate(_ release: AppRelease.Release, proceed: @escaping () -> Void) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "有新版本 \(release.version)（目前 \(AppRelease.currentVersion)）"
+        let notes = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        alert.informativeText = (notes.isEmpty ? "" : String(notes.prefix(600)) + "\n\n") +
+            "更新會下載並驗證 GitHub 上的新版，完成後自動重新開啟。CrossOver 容器、登入與設定都會保留。"
+        alert.addButton(withTitle: "立即更新")
+        alert.addButton(withTitle: "稍後")
+        alert.addButton(withTitle: "略過此版本")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            installUpdate(release, proceed: proceed)
+        case .alertThirdButtonReturn:
+            UserDefaults.standard.set(release.version, forKey: "SkippedUpdateVersion")
+            proceed()
+        default:
+            proceed()
+        }
+    }
+
+    private func installUpdate(_ release: AppRelease.Release, proceed: @escaping () -> Void) {
+        let bundle = Bundle.main.bundleURL
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 90), styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "瑪奇 Mobile 啟動"
+        let label = NSTextField(labelWithString: "正在下載並驗證 \(release.version)…")
+        label.frame = NSRect(x: 20, y: 50, width: 320, height: 20)
+        let indicator = NSProgressIndicator(frame: NSRect(x: 20, y: 20, width: 320, height: 20))
+        indicator.style = .bar
+        indicator.isIndeterminate = true
+        indicator.startAnimation(nil)
+        panel.contentView?.addSubview(label)
+        panel.contentView?.addSubview(indicator)
+        panel.center()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try AppUpdateInstaller.install(release, over: bundle) }
+            DispatchQueue.main.async {
+                panel.orderOut(nil)
+                switch result {
+                case .success:
+                    self.relaunch(bundle)
+                case .failure(let error):
+                    let alert = NSAlert()
+                    alert.messageText = "無法自動更新"
+                    alert.informativeText = "\(error.localizedDescription)\n\n可以先用目前版本繼續遊玩，或到 GitHub 手動下載新版 DMG。"
+                    alert.addButton(withTitle: "繼續遊玩")
+                    alert.addButton(withTitle: "開啟下載頁面")
+                    if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(AppRelease.latestPage) }
+                    proceed()
+                }
+            }
+        }
+    }
+
+    private func installNetworkSettings() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "套用網路相容設定"
+        alert.informativeText = "第一次使用需要調大 macOS 的 TCP 收送緩衝區，改善 Nexon 下載驗證與其他玩家同步，並在開機時自動維持。\n\n下一步 macOS 會要求一次管理員密碼；密碼由系統處理，此工具不會看到或保存。"
+        alert.addButton(withTitle: "繼續")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { NSApp.terminate(nil); return false }
+        guard let script = Bundle.main.url(forResource: "network-settings", withExtension: "sh") else {
+            fail("安裝檔不完整", "App 內缺少網路設定腳本，請重新下載最新版 DMG。")
+            return false
+        }
+        var error: NSDictionary?
+        NSAppleScript(source: Launcher.networkInstallScript(script))?.executeAndReturnError(&error)
+        if let error {
+            if error[NSAppleScript.errorNumber] as? Int == -128 { NSApp.terminate(nil); return false }
+            fail("無法套用網路相容設定", "\(error[NSAppleScript.errorMessage] as? String ?? "")\n\n請重新開啟「瑪奇 Mobile 啟動」再試一次。")
+            return false
+        }
+        guard Launcher.tcpBuffersSufficient() else {
+            fail("網路相容設定未生效", "macOS 未回報新的 TCP 緩衝區數值。請重新開機後再開啟「瑪奇 Mobile 啟動」。")
+            return false
+        }
+        return true
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -438,10 +1590,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                  action: ("開啟 CrossOver 官方下載", Launcher.crossOverDownloadURL))
             return
         }
-        guard (Launcher.tcpBuffer() ?? 0) >= 1_000_000 else {
-            fail("需要安裝網路相容設定", "ZIP 安裝請解壓縮整包，執行最外層的「安裝並啟動.command」，並完成管理員驗證。\n\nHomebrew 安裝請在終端機執行：\nsudo \"$(command -v mabinogi-mobile-network)\" install\n\n完成後再開啟「瑪奇 Mobile 啟動」。")
-            return
-        }
+        guard Launcher.tcpBuffersSufficient() || installNetworkSettings() else { return }
         let root = Launcher.configuredBottleRoot()
         guard !root.path.contains(":") else {
             fail("CrossOver 容器資料夾的路徑含有冒號", "CrossOver 的命令列會把冒號視為資料夾分隔符號。請在 CrossOver 的「系統整合」設定中選擇路徑沒有冒號的容器資料夾。")
@@ -545,10 +1694,38 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             fail("無法自動套用 DXMT", "請確認容器「\(bottle.name)」的 cxbottle.conf 可寫入，再重新開啟。若選錯容器，請用 --choose-bottle 重新選擇。\n\n\(error.localizedDescription)")
             return
         }
+        do {
+            try Launcher.configureWebView(wine: wine, bottle: bottle, url: url)
+        } catch {
+            fail("無法套用課金網頁相容修正", "請確認容器「\(bottle.name)」內的 ToyWebView\\cefhelper.exe 可寫入，再重新開啟。遊戲更新後若再次全白，重開啟動器即可自動重套。\n\n\(error.localizedDescription)")
+            return
+        }
+        do {
+            try Launcher.configureBootConfig(bottle: bottle, url: url)
+        } catch {
+            fail("無法套用角色載入加速設定", "請確認容器「\(bottle.name)」內的 MabinogiMobile_Data\\boot.config 可寫入，再重新開啟。\n\n\(error.localizedDescription)")
+            return
+        }
+        Launcher.configureVideoClips(bottle: bottle, url: url)
+        do {
+            try Launcher.configureMediaFoundation(wine: wine, bottle: bottle, url: url)
+        } catch {
+            fail("無法套用宣傳影片顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 與 CrossOver 的 Wine 目錄可寫入，再重新開啟。\n\n\(error.localizedDescription)")
+            return
+        }
+        do {
+            try Launcher.configureProcessMemory(wine: wine, bottle: bottle, url: url)
+        } catch {
+            fail("無法套用其他玩家顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 與 CrossOver 的 Wine 目錄可寫入，再重新開啟。\n\n\(error.localizedDescription)")
+            return
+        }
         let id = UUID(), task = Process()
         task.executableURL = wine
         task.arguments = Launcher.arguments(bottle: bottle, url: url)
-        task.environment = Launcher.environment(bottle: bottle, inherited: ProcessInfo.processInfo.environment)
+        task.environment = Launcher.environment(
+            bottle: bottle,
+            inherited: ProcessInfo.processInfo.environment,
+            taiwanVideoFix: Launcher.isTaiwanGameURL(url))
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         task.terminationHandler = { [weak self] finishedTask in
@@ -745,6 +1922,116 @@ if CommandLine.arguments.contains("--self-test") {
             let linkedTarget = try Data(contentsOf: otherConfig)
             precondition(linkedTarget == original)
         }
+
+        let toy = bottle.taiwanToyWebViewHelper.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: toy, withIntermediateDirectories: true)
+        let helper = bottle.taiwanToyWebViewHelper
+        let savedOriginal = toy.appendingPathComponent(BottleWebView.originalName)
+        let fakeGameHelper = Data(repeating: 0x41, count: 200_000) + Data("not-a-wrapper".utf8)
+        try fakeGameHelper.write(to: helper)
+        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        precondition(FileManager.default.fileExists(atPath: savedOriginal.path))
+        precondition(BottleWebView.isInstalledWrapper(at: helper))
+        let firstOriginal = try Data(contentsOf: savedOriginal)
+        precondition(firstOriginal == fakeGameHelper)
+        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        let afterIdempotent = try FileManager.default.attributesOfItem(atPath: helper.path)
+        try fakeGameHelper.write(to: helper)
+        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        precondition(BottleWebView.isInstalledWrapper(at: helper))
+        let restoredOriginal = try Data(contentsOf: savedOriginal)
+        precondition(restoredOriginal == fakeGameHelper)
+        precondition(afterIdempotent[.systemFileNumber] as? NSNumber != nil)
+        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: "nxl://play/12345")
+        precondition(BottleWebView.isInstalledWrapper(at: helper))
+
+        let boot = bottle.taiwanBootConfig
+        try FileManager.default.createDirectory(at: boot.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("gfx-enable-gfx-jobs=1\nmax-chunks-per-shader=2\nwait-for-native-debugger=0\n".utf8).write(to: boot)
+        try Launcher.configureBootConfig(bottle: bottle, url: Launcher.gameURL)
+        let optimized = String(decoding: try Data(contentsOf: boot), as: UTF8.self)
+        precondition(optimized.contains("max-chunks-per-shader=\(BottleBootConfig.recommendedShaderChunks())"))
+        precondition(optimized.contains("job-worker-count=\(BottleBootConfig.recommendedJobWorkers())"))
+        precondition(optimized.contains("gpu-skinning=1"))
+        try Launcher.configureBootConfig(bottle: bottle, url: "nxl://play/12345")
+        let afterIgnoredURL = String(decoding: try Data(contentsOf: boot), as: UTF8.self)
+        precondition(afterIgnoredURL == optimized)
+
+        let clips = bottle.directory.appendingPathComponent(
+            "drive_c/users/crossover/AppData/LocalLow/devCAT/瑪奇 Mobile/VideoClips")
+        let clipsRoot = clips.appendingPathComponent("Trailers@zh")
+        try FileManager.default.createDirectory(at: clipsRoot, withIntermediateDirectories: true)
+        let trailerName = "Fixture_trailer!deadbeef.mp4"
+        let partial = clipsRoot.appendingPathComponent(trailerName + ".downloading")
+        try Data([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70] + Data(count: 16)).write(to: partial)
+        precondition(BottleVideoClips.relativeClipPath(from: partial, root: clips) == "Trailers@zh/\(trailerName)")
+        precondition(
+            BottleVideoClips.cdnURL(forRelativePath: "Trailers@zh/\(trailerName)")?.absoluteString
+                == BottleVideoClips.cdnBase + "/Trailers@zh/\(trailerName)")
+        precondition(!BottleVideoClips.mp4PayloadComplete(at: partial))
+        precondition(!BottleVideoClips.videoClipsRoots(in: bottle).isEmpty)
+        Launcher.configureVideoClips(bottle: bottle, url: "nxl://play/12345")
+        precondition(FileManager.default.fileExists(atPath: partial.path))
+        // Missing CDN object (404): recovery is best-effort and must not delete the stub.
+        Launcher.configureVideoClips(bottle: bottle, url: Launcher.gameURL)
+        precondition(FileManager.default.fileExists(atPath: partial.path))
+        precondition(!FileManager.default.fileExists(atPath: clipsRoot.appendingPathComponent(trailerName).path))
+
+        let system32 = bottle.windowsSystem32
+        try FileManager.default.createDirectory(at: system32, withIntermediateDirectories: true)
+        for name in ["mfplat", "mfreadwrite"] {
+            let stub = Data("original-\(name)".utf8)
+            try stub.write(to: system32.appendingPathComponent("\(name).dll"))
+        }
+        try Launcher.configureMediaFoundation(wine: fixtureWine, bottle: bottle, url: "nxl://play/12345")
+        let ignoredURLContents = try Data(contentsOf: system32.appendingPathComponent("mfplat.dll"))
+        precondition(ignoredURLContents == Data("original-mfplat".utf8))
+        let conf = bottle.directory.appendingPathComponent("cxbottle.conf")
+        try? FileManager.default.removeItem(at: conf)
+        try Data("[EnvironmentVariables]\n\"CX_GRAPHICS_BACKEND\" = \"dxmt\"\n".utf8).write(to: conf)
+        try Launcher.configureMediaFoundation(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        for name in ["mfplat", "mfreadwrite"] {
+            guard let bundled = BottleMediaFoundation.bundledDLL(named: name) else {
+                preconditionFailure("missing Support/\(name)-shared.dll")
+            }
+            precondition(BottleMediaFoundation.isPatchedDLL(
+                at: system32.appendingPathComponent("\(name).dll"), expected: bundled))
+            precondition(FileManager.default.fileExists(
+                atPath: system32.appendingPathComponent("\(name).mabinogi-original.dll").path))
+        }
+        let confText = String(decoding: try Data(contentsOf: conf), as: UTF8.self)
+        precondition(confText.contains("WINEDLLOVERRIDES") && confText.contains("mfplat,mfreadwrite=n"))
+        try Launcher.configureMediaFoundation(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        let videoEnv = Launcher.environment(bottle: bottle, inherited: [:], taiwanVideoFix: true)
+        precondition(videoEnv["WINEDLLOVERRIDES"] == "mfplat,mfreadwrite=n")
+        precondition(
+            BottleMediaFoundation.mergingOverrides("d3d11=n") == "d3d11=n;mfplat,mfreadwrite=n")
+
+        let function = "488da42400000000534881ec900000004183f8474889d3771f65488b042530000000c740687a00000031c04881c4900000005bc30f1f40004c8d44243041b958000000ba0300000048c744242000000000ff1529c7090085c075458b442440c70348000000f30f6f442448f30f6f4c2458f30f6f5424680f114308f30f6f5c2478894304b8010000000f114b18"
+        var functionBytes = [UInt8]()
+        var hex = function[...]
+        while !hex.isEmpty { functionBytes.append(UInt8(hex.prefix(2), radix: 16)!); hex = hex.dropFirst(2) }
+        let kernelBase = Data(repeating: 0x90, count: 0x60) + Data(functionBytes) + Data(repeating: 0x90, count: 0x93) +
+            Data(repeating: 0xcc, count: 32) + Data(repeating: 0x90, count: 0x40)
+        let kernelBaseFile = system32.appendingPathComponent("kernelbase.dll")
+        try kernelBase.write(to: kernelBaseFile)
+        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: "nxl://play/12345")
+        let ignoredKernelBase = try Data(contentsOf: kernelBaseFile)
+        precondition(ignoredKernelBase == kernelBase)
+        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        let patchedKernelBase = try Data(contentsOf: kernelBaseFile)
+        precondition(patchedKernelBase.count == kernelBase.count && BottleProcessMemory.isPatched(patchedKernelBase))
+        precondition(patchedKernelBase[0x60 + 0x84] == 0xe9 && patchedKernelBase[0x180] == 0x83)
+        let kernelBaseBackup = try Data(contentsOf: system32.appendingPathComponent(BottleProcessMemory.backupName))
+        precondition(kernelBaseBackup == kernelBase)
+        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        let repatchedKernelBase = try Data(contentsOf: kernelBaseFile)
+        precondition(repatchedKernelBase == patchedKernelBase)
+        let unknownKernelBase = Data(repeating: 0xcc, count: 0x400)
+        try unknownKernelBase.write(to: kernelBaseFile)
+        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        let untouchedKernelBase = try Data(contentsOf: kernelBaseFile)
+        precondition(untouchedKernelBase == unknownKernelBase)
     } catch {
         fputs("FAIL: CrossOver bottle or DXMT configuration fixture\n", stderr)
         exit(1)
@@ -759,7 +2046,31 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(Launcher.flags.allSatisfy(args.contains))
     precondition(args.last == "C:\\Program Files (x86)\\Nexon\\Nexon Launcher\\bin\\front_end")
     precondition(!args.contains("--no-sandbox"))
-    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, compatibility flags, automatic DXMT configuration")
+
+    precondition(AppRelease.isNewer("0.1.29", than: "0.1.28") && AppRelease.isNewer("v0.2", than: "0.1.99"))
+    precondition(AppRelease.isNewer("0.1.28.1", than: "0.1.28") && !AppRelease.isNewer("0.1.28", than: "0.1.28.0"))
+    precondition(!AppRelease.isNewer("0.1.27", than: "0.1.28") && !AppRelease.isNewer("latest", than: "0.1.28"))
+    precondition(AppRelease.versionComponents("0.1.") == nil && AppRelease.versionComponents("１.0") == nil)
+    let download = "https://github.com/kimi7011/mabinogi-mobile-macos/releases/download/v0.1.29/"
+    func releaseJSON(tag: String = "v0.1.29", image: String = download + "MabinogiMobileMac.dmg", prerelease: Bool = false) -> Data {
+        let json: [String: Any] = ["tag_name": tag, "body": "修正", "draft": false, "prerelease": prerelease, "assets": [
+            ["name": "MabinogiMobileMac.dmg", "browser_download_url": image],
+            ["name": "SHA256SUMS.txt", "browser_download_url": download + "SHA256SUMS.txt"],
+        ]]
+        return try! JSONSerialization.data(withJSONObject: json)
+    }
+    precondition(AppRelease.parse(releaseJSON()) == AppRelease.Release(
+        version: "0.1.29", notes: "修正", diskImage: URL(string: download + "MabinogiMobileMac.dmg")!,
+        checksums: URL(string: download + "SHA256SUMS.txt")!))
+    precondition(AppRelease.parse(releaseJSON(image: "https://example.com/MabinogiMobileMac.dmg")) == nil)
+    precondition(AppRelease.parse(releaseJSON(prerelease: true)) == nil && AppRelease.parse(releaseJSON(tag: "nightly")) == nil)
+    let digest = String(repeating: "ab", count: 32)
+    precondition(AppRelease.expectedDigest(in: "\(digest)  MabinogiMobileMac.dmg\n", for: "MabinogiMobileMac.dmg") == digest)
+    precondition(AppRelease.expectedDigest(in: "\(digest) *MabinogiMobileMac.dmg", for: "MabinogiMobileMac.dmg") == digest)
+    precondition(AppRelease.expectedDigest(in: "abc  MabinogiMobileMac.dmg", for: "MabinogiMobileMac.dmg") == nil)
+    precondition(Launcher.appleScriptLiteral("/a \"b\"\\c") == "\"/a \\\"b\\\"\\\\c\"")
+    precondition(!AppLocation.isTemporary(URL(fileURLWithPath: NSTemporaryDirectory())))
+    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, compatibility flags, automatic DXMT configuration, video clip recovery, media foundation video fix, process memory fix, release updates")
     exit(0)
 }
 if CommandLine.arguments.contains("--check") {
@@ -769,7 +2080,7 @@ if CommandLine.arguments.contains("--check") {
     let root = Launcher.configuredBottleRoot()
     print("CrossOver bottle folder: \(root.path)")
     print("Nexon bottle found: \(!Launcher.availableBottles(in: root).isEmpty)")
-    print("TCP buffer sufficient: \((Launcher.tcpBuffer() ?? 0) >= 1_000_000)")
+    print("TCP buffers sufficient: \(Launcher.tcpBuffersSufficient())")
     exit(0)
 }
 let delegate = NexonBridge()

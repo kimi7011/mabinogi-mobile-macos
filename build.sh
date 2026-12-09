@@ -11,9 +11,43 @@ fi
 stage="$(mktemp -d "$build_dir/.mabinogi-build.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 app="$stage/瑪奇 Mobile 啟動.app"
-mkdir -p "$app/Contents/MacOS" "$stage/module-cache"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/module-cache"
 cp "$project_dir/Info.plist" "$app/Contents/Info.plist"
 cp "$project_dir/NexonBridge.swift" "$stage/main.swift"
+wrapper_pe="$project_dir/Support/cefhelper-wrapper.pe"
+vuplex_pe="$project_dir/Support/vuplex-wrapper.pe"
+mkdir -p "$project_dir/Support"
+if [ ! -f "$wrapper_pe" ]; then
+    if ! command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+        echo '找不到 Support/cefhelper-wrapper.pe，且未安裝 i686-w64-mingw32-gcc。' >&2
+        exit 1
+    fi
+    i686-w64-mingw32-gcc -O2 -s -mwindows -o "$wrapper_pe" "$project_dir/cefhelper-wrapper.c" -static
+fi
+if [ ! -f "$vuplex_pe" ]; then
+    if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+        echo '找不到 Support/vuplex-wrapper.pe，且未安裝 x86_64-w64-mingw32-gcc。' >&2
+        exit 1
+    fi
+    x86_64-w64-mingw32-gcc -O2 -s -mwindows \
+        -DREAL_NAME='\"Vuplex WebView.mabinogi-original.exe\"' \
+        -o "$vuplex_pe" "$project_dir/cefhelper-wrapper.c" -static
+fi
+cp "$wrapper_pe" "$app/Contents/Resources/cefhelper-wrapper.pe"
+cp "$vuplex_pe" "$app/Contents/Resources/vuplex-wrapper.pe"
+for mf_dll in mfplat-shared.dll mfreadwrite-shared.dll; do
+    if [ ! -f "$project_dir/Support/$mf_dll" ]; then
+        echo "找不到 Support/$mf_dll（Unity/DXMT 宣傳影片修正所需）。" >&2
+        exit 1
+    fi
+    cp "$project_dir/Support/$mf_dll" "$app/Contents/Resources/$mf_dll"
+done
+cp "$project_dir/network-settings.sh" "$app/Contents/Resources/network-settings.sh"
+for dxvk_dll in dxvk-d3d11.dll dxvk-dxgi.dll; do
+    if [ -f "$project_dir/Support/$dxvk_dll" ]; then
+        cp "$project_dir/Support/$dxvk_dll" "$app/Contents/Resources/$dxvk_dll"
+    fi
+done
 if [ -n "${MABINOGI_ICON_PATH:-}" ]; then
     /usr/bin/iconutil -c iconset -o "$stage/CustomIcon.iconset" "$MABINOGI_ICON_PATH"
     mkdir -p "$app/Contents/Resources"
@@ -36,3 +70,36 @@ if [ -e "$build_dir/瑪奇 Mobile 啟動.app" ]; then
 fi
 mv "$app" "$build_dir/瑪奇 Mobile 啟動.app"
 echo "建置完成：$build_dir/瑪奇 Mobile 啟動.app"
+
+# Release image: MABINOGI_DMG_PATH=/absolute/folder bash build.sh /absolute/build-folder
+if [ -n "${MABINOGI_DMG_PATH:-}" ]; then
+    if [ -n "${MABINOGI_ICON_PATH:-}" ]; then
+        echo '發行版 DMG 不內嵌圖示（App 會在使用者電腦上下載官方圖示），請勿同時設定 MABINOGI_ICON_PATH。' >&2
+        exit 1
+    fi
+    mkdir -p "$MABINOGI_DMG_PATH"
+    dmg_dir="$(cd "$MABINOGI_DMG_PATH" && pwd)"
+    dmg="$dmg_dir/MabinogiMobileMac.dmg"
+    if [ -e "$dmg" ]; then echo "輸出位置已有 $dmg，請改用新的資料夾。" >&2; exit 1; fi
+    image_root="$stage/image"
+    mkdir -p "$image_root"
+    /usr/bin/ditto "$build_dir/瑪奇 Mobile 啟動.app" "$image_root/瑪奇 Mobile 啟動.app"
+    ln -s /Applications "$image_root/應用程式"
+    cp "$project_dir/uninstall.command" "$image_root/解除安裝.command"
+    cat > "$image_root/打不開請看這裡.txt" <<'EOF'
+1. 把「瑪奇 Mobile 啟動」拖到「應用程式」，再從「應用程式」開啟。
+2. 若 macOS 顯示「無法打開」或「無法驗證開發者」，先按「完成」，
+   到「系統設定 → 隱私權與安全性」，往下找到「瑪奇 Mobile 啟動」，按「強制打開」，
+   再輸入 Mac 登入密碼確認。這只需要做一次，之後的更新會由 App 自動完成。
+3. 第一次開啟時，App 會請你輸入一次管理員密碼來套用網路相容設定。
+
+使用前需先安裝 CrossOver，並在容器內安裝台灣版 Nexon Launcher：
+https://github.com/kimi7011/mabinogi-mobile-macos
+EOF
+    /usr/bin/hdiutil create -quiet -volname '瑪奇 Mobile 啟動' -srcfolder "$image_root" \
+        -fs HFS+ -format UDZO -imagekey zlib-level=9 "$dmg"
+    /usr/bin/hdiutil verify -quiet "$dmg"
+    (cd "$dmg_dir" && /usr/bin/shasum -a 256 MabinogiMobileMac.dmg > SHA256SUMS.txt)
+    echo "DMG 完成：$dmg"
+    echo "上傳到 GitHub Release（標籤 v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$project_dir/Info.plist")）：$dmg 與 $dmg_dir/SHA256SUMS.txt"
+fi

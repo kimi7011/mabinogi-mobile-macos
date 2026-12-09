@@ -2,6 +2,9 @@
 set -euo pipefail
 project_dir="$(cd "$(dirname "$0")" && pwd)"
 target_dir="$HOME/Applications"
+if [ ! -d "$target_dir/瑪奇 Mobile 啟動.app" ] && [ -d "/Applications/瑪奇 Mobile 啟動.app" ]; then
+    target_dir=/Applications
+fi
 keep_network=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -14,7 +17,12 @@ while [ "$#" -gt 0 ]; do
 done
 app="$target_dir/瑪奇 Mobile 啟動.app"
 echo '移除本專案的開機設定；CrossOver 容器、帳號與遊戲安裝資料會保留。'
-if ! $keep_network; then /usr/bin/sudo /bin/bash "$project_dir/network-settings.sh" remove; fi
+network_script="$project_dir/network-settings.sh"
+if [ ! -f "$network_script" ] && [ ! -L "$app" ]; then network_script="$app/Contents/Resources/network-settings.sh"; fi
+if ! $keep_network; then
+    if [ ! -f "$network_script" ]; then echo '找不到網路設定腳本，請用 --keep-network 只移除 App。' >&2; exit 1; fi
+    /usr/bin/sudo /bin/bash "$network_script" remove
+fi
 if [ -L "$app" ]; then echo '目標 App 是符號連結，已保留。' >&2; exit 1; fi
 if [ -d "$app" ]; then
     app_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"

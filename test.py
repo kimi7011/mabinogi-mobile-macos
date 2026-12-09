@@ -31,11 +31,14 @@ elif tool == "chown":
     pass
 elif tool == "sysctl":
     if args[0] == "-n":
-        print(state["value"])
+        key = args[1]
+        print(state["values"][key])
     else:
-        key, value = args[1].split("=", 1)
-        assert key == "net.inet.tcp.sendspace"
-        state["value"] = int(value)
+        assert args[0] == "-w" and len(args) >= 2
+        for item in args[1:]:
+            key, value = item.split("=", 1)
+            assert key in ("net.inet.tcp.sendspace", "net.inet.tcp.recvspace")
+            state["values"][key] = int(value)
         state_file.write_text(json.dumps(state))
 elif tool == "launchctl":
     command = args[0]
@@ -45,7 +48,8 @@ elif tool == "launchctl":
         if state.get("pending", 0):
             state["pending"] -= 1
             if state["pending"] == 0:
-                state["value"] = 1300000
+                state["values"]["net.inet.tcp.sendspace"] = 1300000
+                state["values"]["net.inet.tcp.recvspace"] = 1300000
         print("last exit code = 0")
     elif command in ("bootstrap", "kickstart"):
         if os.environ.get("TEST_BOOTSTRAP_FAIL"):
@@ -54,11 +58,16 @@ elif tool == "launchctl":
             state["plist"] = args[2]
         config = plistlib.loads(pathlib.Path(state["plist"]).read_bytes())
         assert config["RunAtLoad"] is True
-        assert config["ProgramArguments"] == [str(root / "sysctl"), "-w", "net.inet.tcp.sendspace=1300000"]
+        assert config["ProgramArguments"] == [
+            str(root / "sysctl"), "-w",
+            "net.inet.tcp.sendspace=1300000",
+            "net.inet.tcp.recvspace=1300000",
+        ]
         if os.environ.get("TEST_DELAY_RUN"):
             state["pending"] = 2
         else:
-            state["value"] = 1300000
+            state["values"]["net.inet.tcp.sendspace"] = 1300000
+            state["values"]["net.inet.tcp.recvspace"] = 1300000
         state["loaded"] = True
         state["runs"] = state.get("runs", 0) + 1
     elif command == "bootout":
@@ -99,10 +108,16 @@ def test_network_script(built_app=None):
         state_file = root / "state.json"
         plist = daemons / "io.github.kimi7011.mabinogi-mobile-macos.tcp.plist"
 
-        def reset(value=131072):
+        def reset(send=131072, recv=131072):
             if plist.exists() or plist.is_symlink():
                 plist.unlink()
-            state_file.write_text(json.dumps({"value": value, "loaded": False}))
+            state_file.write_text(json.dumps({
+                "values": {"net.inet.tcp.sendspace": send, "net.inet.tcp.recvspace": recv},
+                "loaded": False,
+            }))
+
+        def values(state):
+            return state["values"]["net.inet.tcp.sendspace"], state["values"]["net.inet.tcp.recvspace"]
 
         def run(action, success=True, **environment):
             result = subprocess.run(["/bin/bash", str(script), action], text=True, capture_output=True,
@@ -116,25 +131,28 @@ def test_network_script(built_app=None):
         run("invalid", success=False)
         state = run("install")
         config = plistlib.loads(plist.read_bytes())
-        assert state["value"] == 1300000 and state["loaded"] and state["enabled"]
+        assert values(state) == (1300000, 1300000) and state["loaded"] and state["enabled"]
         assert config["MabinogiOriginalSendspace"] == 131072
+        assert config["MabinogiOriginalRecvspace"] == 131072
         assert plist.stat().st_mode & 0o777 == 0o644
         state = run("install")
         assert state["runs"] == 2
         assert plistlib.loads(plist.read_bytes())["MabinogiOriginalSendspace"] == 131072
-        state["value"] = 131072
+        state["values"] = {"net.inet.tcp.sendspace": 131072, "net.inet.tcp.recvspace": 131072}
         state_file.write_text(json.dumps(state))
-        assert run("install", TEST_DELAY_RUN="1")["value"] == 1300000, "wait for the new run, not a stale successful exit"
+        delayed = run("install", TEST_DELAY_RUN="1")
+        assert values(delayed) == (1300000, 1300000), "wait for the new run, not a stale successful exit"
         state = run("remove")
-        assert state["value"] == 131072 and not state["loaded"] and not plist.exists()
-        assert run("remove")["value"] == 131072
+        assert values(state) == (131072, 131072) and not state["loaded"] and not plist.exists()
+        assert values(run("remove")) == (131072, 131072)
 
         reset()
         run("install")
         state = json.loads(state_file.read_text())
-        state["value"] = 1500000
+        state["values"]["net.inet.tcp.sendspace"] = 1500000
+        state["values"]["net.inet.tcp.recvspace"] = 1600000
         state_file.write_text(json.dumps(state))
-        assert run("remove")["value"] == 1500000, "preserve a later administrator change"
+        assert values(run("remove")) == (1500000, 1600000), "preserve a later administrator change"
 
         reset()
         sentinel = root / "unrelated.plist"
@@ -153,9 +171,29 @@ def test_network_script(built_app=None):
 
         reset()
         run("install", success=False, TEST_BOOTSTRAP_FAIL="1")
-        assert json.loads(state_file.read_text())["value"] == 131072
-        assert run("install")["value"] == 1300000
+        assert values(json.loads(state_file.read_text())) == (131072, 131072)
+        assert values(run("install")) == (1300000, 1300000)
         run("remove")
+
+        # Upgrade an older sendspace-only LaunchDaemon without losing the saved original.
+        reset(send=1300000, recv=131072)
+        plist.write_bytes(plistlib.dumps({
+            "Label": "io.github.kimi7011.mabinogi-mobile-macos.tcp",
+            "ProgramArguments": [str(root / "sysctl"), "-w", "net.inet.tcp.sendspace=1300000"],
+            "RunAtLoad": True,
+            "MabinogiOriginalSendspace": 120000,
+        }))
+        state = json.loads(state_file.read_text())
+        state["loaded"] = True
+        state["plist"] = str(plist)
+        state_file.write_text(json.dumps(state))
+        upgraded = run("install")
+        config = plistlib.loads(plist.read_bytes())
+        assert values(upgraded) == (1300000, 1300000)
+        assert config["ProgramArguments"][3] == "net.inet.tcp.recvspace=1300000"
+        assert config["MabinogiOriginalSendspace"] == 120000
+        assert config["MabinogiOriginalRecvspace"] == 131072
+        assert values(run("remove")) == (120000, 131072)
 
         if built_app:
             package = root / "package"
@@ -390,7 +428,8 @@ if os.environ.get("TEST_OPEN_FAIL"):
             wrapper_run("uninstall.command")
             assert not installed.exists() and not plist.exists()
             assert list((user_root / ".Trash").glob("*/" + app_name))
-            assert json.loads(state_file.read_text())["value"] == 131072
+            assert json.loads(state_file.read_text())["values"] == {
+                "net.inet.tcp.sendspace": 120000, "net.inet.tcp.recvspace": 131072}
             subprocess.run(["/usr/bin/ditto", str(built_app), str(installed)], check=True)
             info = installed / "Contents/Info.plist"
             metadata = plistlib.loads(info.read_bytes())
@@ -421,13 +460,13 @@ if os.environ.get("TEST_OPEN_FAIL"):
             wrapper_run("install.command", success=False, args=("--app-dir", str(alternate), "--keep-network"))
             assert not (alternate / app_name).exists() and not plist.exists()
             state = json.loads(state_file.read_text())
-            state["value"] = 1500000
+            state["values"] = {"net.inet.tcp.sendspace": 1500000, "net.inet.tcp.recvspace": 1500000}
             state_file.write_text(json.dumps(state))
             wrapper_run("install.command", args=("--app-dir", str(alternate), "--keep-network"))
             assert (alternate / app_name).is_dir() and not plist.exists()
             wrapper_run("uninstall.command", args=("--app-dir", str(alternate), "--keep-network"))
             assert not (alternate / app_name).exists() and not plist.exists()
-            assert json.loads(state_file.read_text())["value"] == 1500000
+            assert set(json.loads(state_file.read_text())["values"].values()) == {1500000}
             assert all(action != "open" for action, _ in app_operations()), "legacy and source installs stay manual"
 
             modern = package / "Modern Package"
