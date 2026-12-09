@@ -1075,6 +1075,24 @@ enum AppRelease {
         return Release(version: version, notes: json["body"] as? String ?? "", diskImage: diskImage, checksums: checksums)
     }
 
+    /// Release notes are GitHub Markdown; the update dialog shows them as readable plain text.
+    static func plainNotes(_ markdown: String) -> String {
+        let link = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+        var lines: [String] = []
+        for raw in markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            while line.hasPrefix("#") { line.removeFirst() }
+            line = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("- ") || line.hasPrefix("* ") { line = "• " + line.dropFirst(2) }
+            line = link.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: "$1")
+            line = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            if line.isEmpty, lines.last?.isEmpty ?? true { continue }
+            lines.append(line)
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+
     static func expectedDigest(in checksums: String, for name: String) -> String? {
         for line in checksums.split(whereSeparator: \.isNewline) {
             let fields = line.split(separator: " ", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1391,9 +1409,23 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "有新版本 \(release.version)（目前 \(AppRelease.currentVersion)）"
-        let notes = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        alert.informativeText = (notes.isEmpty ? "" : String(notes.prefix(600)) + "\n\n") +
-            "更新會下載並驗證 GitHub 上的新版，完成後自動重新開啟。CrossOver 容器、登入與設定都會保留。"
+        alert.informativeText = "請看完下方的更新內容再決定是否更新。更新會下載並驗證 GitHub 上的新版，完成後自動重新開啟；CrossOver 容器、登入與設定都會保留。"
+        let notes = AppRelease.plainNotes(release.notes)
+        if !notes.isEmpty {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 260))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let text = NSTextView(frame: scroll.bounds)
+            text.isEditable = false
+            text.isRichText = false
+            text.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+            text.textContainerInset = NSSize(width: 6, height: 6)
+            text.autoresizingMask = [.width]
+            text.textContainer?.widthTracksTextView = true
+            text.string = notes
+            scroll.documentView = text
+            alert.accessoryView = scroll
+        }
         alert.addButton(withTitle: "立即更新")
         alert.addButton(withTitle: "稍後")
         alert.addButton(withTitle: "略過此版本")
@@ -2068,6 +2100,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(AppRelease.expectedDigest(in: "\(digest)  MabinogiMobileMac.dmg\n", for: "MabinogiMobileMac.dmg") == digest)
     precondition(AppRelease.expectedDigest(in: "\(digest) *MabinogiMobileMac.dmg", for: "MabinogiMobileMac.dmg") == digest)
     precondition(AppRelease.expectedDigest(in: "abc  MabinogiMobileMac.dmg", for: "MabinogiMobileMac.dmg") == nil)
+    precondition(AppRelease.plainNotes("## 更新內容\r\n\n\n- **修正** [說明](https://example.com) `x`\n\n") == "更新內容\n\n• 修正 說明 x")
     precondition(Launcher.appleScriptLiteral("/a \"b\"\\c") == "\"/a \\\"b\\\"\\\\c\"")
     precondition(!AppLocation.isTemporary(URL(fileURLWithPath: NSTemporaryDirectory())))
     print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, compatibility flags, automatic DXMT configuration, video clip recovery, media foundation video fix, process memory fix, release updates")
