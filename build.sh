@@ -60,6 +60,26 @@ case "$arch" in arm64|x86_64) ;; *) echo '不支援此處理器架構。' >&2; e
     -module-cache-path "$stage/module-cache" -framework AppKit \
     "$stage/main.swift" "$project_dir/GameExitProcesses.swift" "$project_dir/GameExitTracker.swift" \
     "$project_dir/GameExitTests.swift" -o "$app/Contents/MacOS/NexonBridge"
+icon_file="${MABINOGI_ICON_PATH:-}"
+if [ -n "${MABINOGI_DMG_PATH:-}" ] && [ -z "$icon_file" ]; then
+    # Release builds embed the current Taiwan App Store artwork, validated like the App's runtime fetch.
+    lookup="$stage/app-store.json"
+    artwork_pattern='^https://is[0-9]+-ssl\.mzstatic\.com/image/thumb/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)+[0-9]{2,4}x[0-9]{2,4}bb\.(jpg|jpeg|png|webp)$'
+    fetch() { /usr/bin/curl --disable --fail --silent --show-error --proto '=https' --max-time 30 --max-filesize 4194304 -o "$2" "$1"; }
+    fetch 'https://itunes.apple.com/lookup?id=6759030432&country=tw' "$lookup"
+    track_id="$(/usr/bin/plutil -extract results.0.trackId raw -o - "$lookup")"
+    bundle_id="$(/usr/bin/plutil -extract results.0.bundleId raw -o - "$lookup")"
+    artwork_url="$(/usr/bin/plutil -extract results.0.artworkUrl512 raw -o - "$lookup")"
+    if [[ "$track_id" != 6759030432 || "$bundle_id" != com.nexon.devcat.mm.tw || ! "$artwork_url" =~ $artwork_pattern ]]; then
+        echo '無法驗證台灣 App Store 的瑪奇 Mobile 圖示來源。' >&2
+        exit 1
+    fi
+    if ! fetch "${artwork_url%/*}/1024x1024bb.png" "$stage/artwork"; then fetch "$artwork_url" "$stage/artwork"; fi
+    "$app/Contents/MacOS/NexonBridge" --make-app-icon "$stage/artwork" "$stage/MabinogiOfficial.iconset"
+    icon_file="$app/Contents/Resources/MabinogiOfficial.icns"
+    /usr/bin/iconutil -c icns -o "$icon_file" "$stage/MabinogiOfficial.iconset"
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string MabinogiOfficial.icns' "$app/Contents/Info.plist"
+fi
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
@@ -73,10 +93,6 @@ echo "建置完成：$build_dir/瑪奇 Mobile 啟動.app"
 
 # Release image: MABINOGI_DMG_PATH=/absolute/folder bash build.sh /absolute/build-folder
 if [ -n "${MABINOGI_DMG_PATH:-}" ]; then
-    if [ -n "${MABINOGI_ICON_PATH:-}" ]; then
-        echo '發行版 DMG 不內嵌圖示（App 會在使用者電腦上下載官方圖示），請勿同時設定 MABINOGI_ICON_PATH。' >&2
-        exit 1
-    fi
     mkdir -p "$MABINOGI_DMG_PATH"
     dmg_dir="$(cd "$MABINOGI_DMG_PATH" && pwd)"
     dmg="$dmg_dir/MabinogiMobileMac.dmg"
@@ -96,8 +112,16 @@ if [ -n "${MABINOGI_DMG_PATH:-}" ]; then
 使用前需先安裝 CrossOver，並在容器內安裝台灣版 Nexon Launcher：
 https://github.com/kimi7011/mabinogi-mobile-macos
 EOF
-    /usr/bin/hdiutil create -quiet -volname '瑪奇 Mobile 啟動' -srcfolder "$image_root" \
-        -fs HFS+ -format UDZO -imagekey zlib-level=9 "$dmg"
+    writable="$stage/writable.dmg"
+    /usr/bin/hdiutil create -quiet -volname '瑪奇 Mobile 啟動' -srcfolder "$image_root" -fs HFS+ -format UDRW "$writable"
+    volume="$stage/volume"
+    mkdir -p "$volume"
+    /usr/bin/hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$volume" "$writable"
+    cp "$build_dir/瑪奇 Mobile 啟動.app/Contents/Resources/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$build_dir/瑪奇 Mobile 啟動.app/Contents/Info.plist")" \
+        "$volume/.VolumeIcon.icns"
+    /usr/bin/SetFile -a C "$volume"
+    /usr/bin/hdiutil detach -quiet "$volume"
+    /usr/bin/hdiutil convert -quiet "$writable" -format UDZO -imagekey zlib-level=9 -o "$dmg"
     /usr/bin/hdiutil verify -quiet "$dmg"
     (cd "$dmg_dir" && /usr/bin/shasum -a 256 MabinogiMobileMac.dmg > SHA256SUMS.txt)
     echo "DMG 完成：$dmg"

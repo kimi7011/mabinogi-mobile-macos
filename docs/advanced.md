@@ -48,7 +48,7 @@ bash build.sh
 python3 test.py 'dist/瑪奇 Mobile 啟動.app'
 ```
 
-本機建置可設定 `MABINOGI_ICON_PATH` 指定 `.icns` 圖示（發行版不內嵌）。回報問題時請附 macOS 和 CrossOver 版本，以及出錯的步驟。請遮蔽帳號和登入資訊。
+本機建置可設定 `MABINOGI_ICON_PATH` 指定 `.icns` 圖示。建置發行版（設定 `MABINOGI_DMG_PATH`）時若未指定，會自動下載台灣 App Store 目前的瑪奇 Mobile 圖示，內建到 App 並設為 DMG 卷宗圖示。回報問題時請附 macOS 和 CrossOver 版本，以及出錯的步驟。請遮蔽帳號和登入資訊。
 
 ### 發布新版本
 
