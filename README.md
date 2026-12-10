@@ -1,6 +1,6 @@
 # 瑪奇 Mobile 台服 Mac 啟動器
 
-用 CrossOver 在 Apple 晶片 Mac 玩台服。完成首次設定後，點「瑪奇 Mobile 啟動」就能開遊戲。圖形、課金網頁、宣傳影片、角色載入與其他玩家顯示等相容設定，每次啟動都會自動套用。
+用 CrossOver 在 Apple 晶片 Mac 玩台服。完成首次設定後，點「瑪奇 Mobile 啟動」就能開遊戲。圖形、課金網頁、技能示範與宣傳影片、角色載入與其他玩家顯示等相容設定，每次啟動都會自動套用。
 
 **[下載最新版 DMG](https://github.com/kimi7011/mabinogi-mobile-macos/releases/latest/download/MabinogiMobileMac.dmg)**
 

@@ -30,18 +30,14 @@ if [ ! -f "$vuplex_pe" ]; then
         exit 1
     fi
     x86_64-w64-mingw32-gcc -O2 -s -mwindows \
-        -DREAL_NAME='\"Vuplex WebView.mabinogi-original.exe\"' \
+        -DREAL_NAME='"Vuplex WebView.mabinogi-original.exe"' \
         -o "$vuplex_pe" "$project_dir/cefhelper-wrapper.c" -static
 fi
 cp "$wrapper_pe" "$app/Contents/Resources/cefhelper-wrapper.pe"
 cp "$vuplex_pe" "$app/Contents/Resources/vuplex-wrapper.pe"
-for mf_dll in mfplat-shared.dll mfreadwrite-shared.dll; do
-    if [ ! -f "$project_dir/Support/$mf_dll" ]; then
-        echo "找不到 Support/$mf_dll（Unity/DXMT 宣傳影片修正所需）。" >&2
-        exit 1
-    fi
-    cp "$project_dir/Support/$mf_dll" "$app/Contents/Resources/$mf_dll"
-done
+bash "$project_dir/media/build.sh"
+cp "$project_dir/Support/media/"{mfplat-native.dll,mfreadwrite-native.dll,Wine-LGPL.txt,SharedTextures-MIT.txt} \
+    "$app/Contents/Resources/"
 cp "$project_dir/network-settings.sh" "$app/Contents/Resources/network-settings.sh"
 for dxvk_dll in dxvk-d3d11.dll dxvk-dxgi.dll; do
     if [ -f "$project_dir/Support/$dxvk_dll" ]; then
@@ -114,13 +110,18 @@ https://github.com/kimi7011/mabinogi-mobile-macos
 EOF
     writable="$stage/writable.dmg"
     /usr/bin/hdiutil create -quiet -volname '瑪奇 Mobile 啟動' -srcfolder "$image_root" -fs HFS+ -format UDRW "$writable"
-    volume="$stage/volume"
-    mkdir -p "$volume"
-    /usr/bin/hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$volume" "$writable"
-    cp "$build_dir/瑪奇 Mobile 啟動.app/Contents/Resources/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$build_dir/瑪奇 Mobile 啟動.app/Contents/Info.plist")" \
-        "$volume/.VolumeIcon.icns"
-    /usr/bin/SetFile -a C "$volume"
-    /usr/bin/hdiutil detach -quiet "$volume"
+    # An external build directory may not permit nested mounts. Let macOS
+    # choose the mount point, including when another version is already open.
+    (
+        /usr/bin/hdiutil attach -plist -nobrowse -noautoopen "$writable" > "$stage/mount.plist"
+        disk="$(/usr/bin/plutil -extract system-entities.0.dev-entry raw -o - "$stage/mount.plist")"
+        trap '/usr/bin/hdiutil detach -quiet "$disk"' EXIT
+        volume="$(/usr/bin/python3 -c 'import plistlib,sys
+print(next(e["mount-point"] for e in plistlib.load(sys.stdin.buffer)["system-entities"] if "mount-point" in e))' < "$stage/mount.plist")"
+        cp "$build_dir/瑪奇 Mobile 啟動.app/Contents/Resources/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$build_dir/瑪奇 Mobile 啟動.app/Contents/Info.plist")" \
+            "$volume/.VolumeIcon.icns"
+        /usr/bin/SetFile -a C "$volume"
+    )
     /usr/bin/hdiutil convert -quiet "$writable" -format UDZO -imagekey zlib-level=9 -o "$dmg"
     /usr/bin/hdiutil verify -quiet "$dmg"
     (cd "$dmg_dir" && /usr/bin/shasum -a 256 MabinogiMobileMac.dmg > SHA256SUMS.txt)

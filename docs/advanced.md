@@ -30,7 +30,14 @@
 - **商城課金按「繼續購買」後全白**。結帳會從 `tw.nexon.com/checkout` 轉到 MyCard（`mycard520.com.tw`），但 Wine 的 crypt32 無法建出 MyCard 的 TWCA 憑證鏈，CEF 回報 `ERR_CERT_AUTHORITY_INVALID`，頁面沒有載入所以全白（與 DXMT 無關，維持 **`CX_GRAPHICS_BACKEND=dxmt`** 即可）。啟動器的 `cefhelper` wrapper 會加上 `--ignore-certificate-errors-spki-list`，只放行 TWCA SSL Certification Authority／TWCA CYBER Root CA G3 兩把 CA 公鑰；另會補齊 `Vuplex WebView.exe`、`WineBrowser`→macOS `open`。若 TWCA 日後換發中繼憑證導致再次全白，需更新 `cefhelper-wrapper.c` 裡的 SPKI 雜湊。
 - **其他玩家仍很慢才出現／幾乎不顯示**。啟動器會把遊戲 `boot.config` 的 `max-chunks-per-shader` 從官方手機向預設 `2` 調高（依記憶體；16GB 約為 `16`），並加上 `job-worker-count`／`gpu-skinning`，加速著色器與角色模型載入。請完全退出遊戲後用「瑪奇 Mobile 啟動」重開。仍可確認 TCP：`sysctl -n net.inet.tcp.sendspace net.inet.tcp.recvspace` 應為 `1300000`。遊戲內「其他玩家顯示」請勿開到最低；圖形設定裡 `OtherPlayerDensity` 建議維持較高。
 - **寬闊地圖上其他玩家只剩名字、很久或完全不出現人物**。根因是 Wine 的 `K32GetProcessMemoryInfo` 不填 `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage`，Unity 的「System Used Memory」讀到堆疊殘值，遊戲誤判記憶體壓力為 Severe／Critical（PC 門檻約為系統記憶體減 400MB），便停止把周圍玩家升級為完整模型（Windows／VM 正常）。啟動器會在容器與 CrossOver 的 Wine `x86_64-windows` 修補 `kernelbase.dll`，讓 `cb>=0x50` 時把 `WorkingSetSize` 寫入 `PrivateUsage`（原檔另存 `kernelbase.mabinogi-original.dll`）；只比對已知 CrossOver 版本的位元組，不符就略過，不修改遊戲檔案。CrossOver 升級後重開啟動器會再套用；若新版 CrossOver 不再吻合，需更新 `NexonBridge.swift` 的 `BottleProcessMemory` 樣式。
-- **主畫面綠框宣傳（如「挑戰全新的深淵」）空白**。兩層原因：（1）`VideoClips/Trailers@zh/*.mp4.downloading` 下載中斷時遊戲不播放；（2）在 DXMT 下 Unity VideoPlayer 的 Media Foundation 影格無法分享（`GetSharedHandle` 為空）會整格透明。啟動器會續傳卡住的預告片，並把已驗證的 `mfplat`／`mfreadwrite` 裝進容器 **與 CrossOver 的 Wine `x86_64-windows`**（遊戲實際從此載入；原檔另存 `*.mabinogi-original.dll`），並在 `cxbottle.conf` 寫入 `WINEDLLOVERRIDES=mfplat,mfreadwrite=n`。請在 CrossOver 對該容器按「結束所有應用程式」後，再用「瑪奇 Mobile 啟動」重開。CrossOver 升級可能還原 Wine DLL，重開啟動器會再套用。
+- **按 C 開啟「戰鬥技能」後，示範影片歪斜或出現綠線**。請完全退出遊戲與 Nexon Launcher，再用更新後的「瑪奇 Mobile 啟動」開啟原容器。不用刪除影片或重裝遊戲。若仍有異常，請附技能名稱、macOS 和 CrossOver 版本，以及遮蔽個人資料的截圖。
+- **主畫面綠框宣傳空白**。啟動器會嘗試續傳中斷的預告片，並讓 Unity 在 DXMT 下取得可分享的影片影格。若舊程序尚未結束，請在 CrossOver 對該容器選「結束所有應用程式」，再用啟動器重開。
+
+### 影片相容設定
+
+CrossOver 26.3 讀取部分 466×310 技能影片時，NV12 亮度資料每列包含 2 個填補位元組。影片處理器以 466 位元組讀取 468 位元組的資料列，畫面就會逐列錯位。自 v0.1.32 起，若來源提供相同尺寸、相同幀率且每列緊密排列的 YUY2 格式，啟動器隨附的 Media Foundation 讀取器會優先使用它。其餘影片保留原本的格式選擇順序。
+
+影片修正只在選定容器的 `windows/system32` 安裝 `mfplat.dll` 和 `mfreadwrite.dll`，保留首次備份 `*.mabinogi-original.dll`，並在 `cxbottle.conf` 設定 `WINEDLLOVERRIDES=mfplat,mfreadwrite=n`。舊版已寫入 CrossOver 共用目錄的影片 DLL 會留在原處，新版從容器載入。
 
 ## 移除、備份與管理
 
@@ -41,19 +48,21 @@
 
 ## 開發
 
-在裝有 Apple Command Line Tools 的 Mac 上執行：
+建置需要 Apple Command Line Tools、MinGW-w64 和 Bison 3 以上。使用 Homebrew 時，可執行 `brew install mingw-w64 bison`。首次建置會下載並核對 [Wine 11.0](https://github.com/wine-mirror/wine/tree/wine-11.0) 和 [Furkan Doğan 的共享材質修正](https://github.com/FurkanDGN/wine-mfplat-shared-textures/tree/abb03c69f917fed9df342c9bd9f73cf53e9027b0)，套用本專案的 [NV12 修正](../media/mfreadwrite-padded-nv12.patch)。[建置腳本](../media/build.sh) 會在 `Support/media/` 快取結果，原始碼版本、補丁或檔案校驗值變動時會重新建置。
 
 ```sh
 bash build.sh
 python3 test.py 'dist/瑪奇 Mobile 啟動.app'
 ```
 
+若已安裝 CrossOver 和支援 libx264 的 FFmpeg，可執行 `bash media/test-video.sh 'dist/瑪奇 Mobile 啟動.app'`。測試會建立臨時容器，用 466×310、1280×852 和 480×270 三種無聲黑白條紋影片，逐列檢查影格位置及 DXGI 共享控制代碼。測試不需登入遊戲。
+
 本機建置可設定 `MABINOGI_ICON_PATH` 指定 `.icns` 圖示。建置發行版（設定 `MABINOGI_DMG_PATH`）時若未指定，會自動下載台灣 App Store 目前的瑪奇 Mobile 圖示，內建到 App 並設為 DMG 卷宗圖示。回報問題時請附 macOS 和 CrossOver 版本，以及出錯的步驟。請遮蔽帳號和登入資訊。
 
 ### 發布新版本
 
 1. 把 `Info.plist` 的 `CFBundleShortVersionString` 改成新版本（例如 `0.1.30`），`CFBundleVersion` 加一。
-2. 建置 App 與 DMG（`Support/` 內的 DLL 不在 git 中，需在已有這些檔案的 Mac 上建置）：
+2. 建置 App 與 DMG。首次建置需連線取得上述原始碼。
 
    ```sh
    out="$(mktemp -d)"; MABINOGI_DMG_PATH="$out/release" bash build.sh "$out"

@@ -1,0 +1,82 @@
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -2225,12 +2225,57 @@
+         free(entry);
+     return hr;
+ }
++
++/* CrossOver's parser supplies DWORD-padded NV12 rows, but its DXGI video
++ * processor consumes tightly packed rows. For example, a 466x310 frame has
++ * 468 bytes per luma row. Prefer an equivalent packed format when offered
++ * by the source. Never reinterpret pixels or change the requested output. */
++static IMFMediaType *find_packed_video_type(struct source_reader *reader, DWORD index, IMFMediaType *output)
++{
++    UINT64 size, rate, candidate_size, candidate_rate;
++    IMFMediaType *type;
++    GUID subtype;
++    UINT32 stride;
++    unsigned int i;
++    BOOL padded;
+
++    if (!(reader->flags & SOURCE_READER_DXGI_DEVICE_MANAGER)
++            || FAILED(IMFMediaType_GetGUID(output, &MF_MT_SUBTYPE, &subtype))
++            || !IsEqualGUID(&subtype, &MFVideoFormat_ARGB32)
++            || FAILED(source_reader_get_native_media_type(reader, index, 0, &type)))
++        return NULL;
++
++    padded = SUCCEEDED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype))
++            && IsEqualGUID(&subtype, &MFVideoFormat_NV12)
++            && SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &size))
++            && ((size >> 32) & 3) == 2
++            && SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride))
++            && stride == (size >> 32) + 2
++            && SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_RATE, &rate));
++    IMFMediaType_Release(type);
++    if (!padded) return NULL;
++
++    for (i = 1; SUCCEEDED(source_reader_get_native_media_type(reader, index, i, &type)); ++i)
++    {
++        if (SUCCEEDED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype))
++                && IsEqualGUID(&subtype, &MFVideoFormat_YUY2)
++                && SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &candidate_size))
++                && candidate_size == size
++                && SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_RATE, &candidate_rate))
++                && candidate_rate == rate
++                && SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride))
++                && stride == 2 * (size >> 32))
++            return type;
++        IMFMediaType_Release(type);
++    }
++    return NULL;
++}
++
+ static HRESULT source_reader_create_decoder_for_stream(struct source_reader *reader, DWORD index, IMFMediaType *output_type)
+ {
+     BOOL enable_advanced = FALSE, allow_processor = TRUE;
+     struct media_stream *stream = &reader->streams[index];
+-    IMFMediaType *input_type;
++    IMFMediaType *input_type, *preferred = NULL;
+     unsigned int i = 0;
+     GUID major;
+     HRESULT hr;
+@@ -2238,9 +2283,19 @@
+     if (SUCCEEDED(IMFMediaType_GetMajorType(output_type, &major)) && IsEqualGUID(&major, &MFMediaType_Video))
+         allow_processor = source_reader_allow_video_processor(reader, &enable_advanced);
+
+-    while (SUCCEEDED(hr = source_reader_get_native_media_type(reader, index, i++, &input_type)))
++    if (enable_advanced)
++        preferred = find_packed_video_type(reader, index, output_type);
++
++    /* If the preferred transform fails, retry the original native order. */
++    while (preferred || SUCCEEDED(hr = source_reader_get_native_media_type(reader, index, i++, &input_type)))
+     {
+         struct transform_entry *entry;
++
++        if (preferred)
++        {
++            input_type = preferred;
++            preferred = NULL;
++        }
+
+         /* first, try to append a single processor, then try again with a decoder and a processor */
+         if ((allow_processor && SUCCEEDED(hr = source_reader_create_transform(reader, FALSE, FALSE, input_type, output_type, &entry)))

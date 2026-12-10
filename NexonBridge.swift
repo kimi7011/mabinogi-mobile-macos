@@ -576,17 +576,17 @@ enum BottleGraphics {
 }
 
 enum BottleMediaFoundation {
-    /// Wine 11.0 mfplat/mfreadwrite with shareable DXGI textures so Unity VideoPlayer
-    /// frames appear under DXMT (otherwise GetSharedHandle is null → empty lobby trailer).
+    /// Wine 11.0 with shared DXGI textures and a packed input for padded NV12 skill clips.
+    /// Native modules load from the selected bottle, even if an older builtin is present.
     private static let dllNames = ["mfplat", "mfreadwrite"]
-    private static let resourceSuffix = "-shared.dll"
+    private static let resourceSuffix = "-native.dll"
     private static let backupSuffix = ".mabinogi-original.dll"
     private static let overrideValue = "mfplat,mfreadwrite=n"
 
     static func bundledDLL(named name: String) -> URL? {
         let fileName = name + resourceSuffix
         let fm = FileManager.default
-        if let bundled = Bundle.main.url(forResource: name + "-shared", withExtension: "dll"),
+        if let bundled = Bundle.main.url(forResource: fileName, withExtension: nil),
            fm.isReadableFile(atPath: bundled.path) {
             return bundled
         }
@@ -596,7 +596,7 @@ enum BottleMediaFoundation {
         if fm.isReadableFile(atPath: beside.path) { return beside }
         let support = URL(fileURLWithPath: #file)
             .deletingLastPathComponent()
-            .appendingPathComponent("Support/\(fileName)")
+            .appendingPathComponent("Support/media/\(fileName)")
         return fm.isReadableFile(atPath: support.path) ? support : nil
     }
 
@@ -613,11 +613,6 @@ enum BottleMediaFoundation {
         options: .caseInsensitive
     )
     private static let sectionHeader = try! NSRegularExpression(pattern: #"^\[(.*)\][ \t]*(?:;[^\]]*)?$"#)
-
-    static func wineBuiltinDirectory(wine: URL) -> URL {
-        wine.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("lib/wine/x86_64-windows", isDirectory: true)
-    }
 
     static func installPatchedDLLs(into directory: URL) throws {
         let fm = FileManager.default
@@ -698,15 +693,8 @@ enum BottleMediaFoundation {
         throw CocoaError(.fileWriteUnknown)
     }
 
-    static func apply(to bottle: NexonBottle, wine: URL?) throws {
+    static func apply(to bottle: NexonBottle) throws {
         try installPatchedDLLs(into: bottle.windowsSystem32)
-        // CrossOver loads builtin MF from its app lib, not bottle system32 — patch that too.
-        if let wine {
-            let builtins = wineBuiltinDirectory(wine: wine)
-            if FileManager.default.fileExists(atPath: builtins.path) {
-                try installPatchedDLLs(into: builtins)
-            }
-        }
         try applyBottleOverrides(to: bottle)
     }
 
@@ -810,10 +798,15 @@ enum BottleProcessMemory {
         return true
     }
 
+    static func wineBuiltinDirectory(wine: URL) -> URL {
+        wine.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("lib/wine/x86_64-windows", isDirectory: true)
+    }
+
     static func apply(to bottle: NexonBottle, wine: URL?) throws {
         try patchKernelBase(in: bottle.windowsSystem32)
         if let wine {
-            let builtins = BottleMediaFoundation.wineBuiltinDirectory(wine: wine)
+            let builtins = wineBuiltinDirectory(wine: wine)
             if FileManager.default.fileExists(atPath: builtins.path) {
                 try patchKernelBase(in: builtins)
             }
@@ -933,9 +926,9 @@ enum Launcher {
         _ = BottleVideoClips.recoverIncompleteDownloads(in: bottle)
     }
 
-    static func configureMediaFoundation(wine: URL, bottle: NexonBottle, url: String) throws {
+    static func configureMediaFoundation(bottle: NexonBottle, url: String) throws {
         guard isTaiwanGameURL(url) else { return }
-        try BottleMediaFoundation.apply(to: bottle, wine: wine)
+        try BottleMediaFoundation.apply(to: bottle)
     }
 
     static func configureProcessMemory(wine: URL, bottle: NexonBottle, url: String) throws {
@@ -1740,9 +1733,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         }
         Launcher.configureVideoClips(bottle: bottle, url: url)
         do {
-            try Launcher.configureMediaFoundation(wine: wine, bottle: bottle, url: url)
+            try Launcher.configureMediaFoundation(bottle: bottle, url: url)
         } catch {
-            fail("無法套用宣傳影片顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 與 CrossOver 的 Wine 目錄可寫入，再重新開啟。\n\n\(error.localizedDescription)")
+            fail("無法套用技能與宣傳影片顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 和 cxbottle.conf 可寫入，再重新開啟。\n\n\(error.localizedDescription)")
             return
         }
         do {
@@ -2011,21 +2004,29 @@ if CommandLine.arguments.contains("--self-test") {
 
         let system32 = bottle.windowsSystem32
         try FileManager.default.createDirectory(at: system32, withIntermediateDirectories: true)
+        let builtinDirectory = BottleProcessMemory.wineBuiltinDirectory(wine: fixtureWine)
+        try FileManager.default.createDirectory(at: builtinDirectory, withIntermediateDirectories: true)
         for name in ["mfplat", "mfreadwrite"] {
             let stub = Data("original-\(name)".utf8)
             try stub.write(to: system32.appendingPathComponent("\(name).dll"))
+            try stub.write(to: builtinDirectory.appendingPathComponent("\(name).dll"))
         }
-        try Launcher.configureMediaFoundation(wine: fixtureWine, bottle: bottle, url: "nxl://play/12345")
+        try Launcher.configureMediaFoundation(bottle: bottle, url: "nxl://play/12345")
         let ignoredURLContents = try Data(contentsOf: system32.appendingPathComponent("mfplat.dll"))
         precondition(ignoredURLContents == Data("original-mfplat".utf8))
         let conf = bottle.directory.appendingPathComponent("cxbottle.conf")
         try? FileManager.default.removeItem(at: conf)
         try Data("[EnvironmentVariables]\n\"CX_GRAPHICS_BACKEND\" = \"dxmt\"\n".utf8).write(to: conf)
-        try Launcher.configureMediaFoundation(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureMediaFoundation(bottle: bottle, url: Launcher.gameURL)
         for name in ["mfplat", "mfreadwrite"] {
             guard let bundled = BottleMediaFoundation.bundledDLL(named: name) else {
-                preconditionFailure("missing Support/\(name)-shared.dll")
+                preconditionFailure("missing Support/media/\(name)-native.dll")
             }
+            let image = try Data(contentsOf: bundled)
+            precondition(image.starts(with: [0x4d, 0x5a]) && image.count > 80)
+            precondition(image[64..<80] != Data("Wine builtin DLL".utf8))
+            let builtin = try Data(contentsOf: builtinDirectory.appendingPathComponent("\(name).dll"))
+            precondition(builtin == Data("original-\(name)".utf8))
             precondition(BottleMediaFoundation.isPatchedDLL(
                 at: system32.appendingPathComponent("\(name).dll"), expected: bundled))
             precondition(FileManager.default.fileExists(
@@ -2033,7 +2034,15 @@ if CommandLine.arguments.contains("--self-test") {
         }
         let confText = String(decoding: try Data(contentsOf: conf), as: UTF8.self)
         precondition(confText.contains("WINEDLLOVERRIDES") && confText.contains("mfplat,mfreadwrite=n"))
-        try Launcher.configureMediaFoundation(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureMediaFoundation(bottle: bottle, url: Launcher.gameURL)
+        // Upgrading a bottle with a prior launcher DLL must preserve the first backup.
+        let installedReader = system32.appendingPathComponent("mfreadwrite.dll")
+        try Data("previous-launcher".utf8).write(to: installedReader, options: .atomic)
+        try Launcher.configureMediaFoundation(bottle: bottle, url: Launcher.gameURL)
+        let originalReader = try Data(contentsOf: system32.appendingPathComponent("mfreadwrite.mabinogi-original.dll"))
+        precondition(originalReader == Data("original-mfreadwrite".utf8))
+        precondition(BottleMediaFoundation.isPatchedDLL(
+            at: installedReader, expected: BottleMediaFoundation.bundledDLL(named: "mfreadwrite")!))
         let videoEnv = Launcher.environment(bottle: bottle, inherited: [:], taiwanVideoFix: true)
         precondition(videoEnv["WINEDLLOVERRIDES"] == "mfplat,mfreadwrite=n")
         precondition(
@@ -2103,7 +2112,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(AppRelease.plainNotes("## 更新內容\r\n\n\n- **修正** [說明](https://example.com) `x`\n\n") == "更新內容\n\n• 修正 說明 x")
     precondition(Launcher.appleScriptLiteral("/a \"b\"\\c") == "\"/a \\\"b\\\"\\\\c\"")
     precondition(!AppLocation.isTemporary(URL(fileURLWithPath: NSTemporaryDirectory())))
-    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, compatibility flags, automatic DXMT configuration, video clip recovery, media foundation video fix, process memory fix, release updates")
+    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, compatibility flags, automatic DXMT configuration, video clip recovery, bottle-local Media Foundation install and upgrade, process memory fix, release updates")
     exit(0)
 }
 if CommandLine.arguments.contains("--check") {
