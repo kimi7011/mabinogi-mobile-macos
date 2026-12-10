@@ -16,6 +16,16 @@ func testGameExitTracker() {
     precondition(playing.soleIdleLauncher == nil && empty.soleIdleLauncher == nil)
     precondition(GameExitSnapshot(games: [], launchers: [launcher, otherLauncher]).soleIdleLauncher == nil)
 
+    var focus = GameFocusRecovery()
+    let twoGames = GameExitSnapshot(games: [game, replacement], launchers: [launcher])
+    precondition(!focus.shouldStart(for: nil) && !focus.shouldStart(for: launcherOnly))
+    precondition(!focus.shouldStart(for: twoGames) && focus.shouldStart(for: playing))
+    precondition(!focus.shouldStart(for: playing) && !focus.shouldStart(for: nil))
+    precondition(!focus.shouldStart(for: empty) && !focus.shouldStart(for: playing))
+    precondition(focus.shouldStart(for: playingAgain) && !focus.shouldStart(for: playingAgain))
+    let reused = WatchedProcess(pid: replacement.pid, startSeconds: 111, startMicroseconds: 1)
+    precondition(focus.shouldStart(for: GameExitSnapshot(games: [reused], launchers: [])))
+
     func expect(_ tracker: inout GameExitTracker, _ snapshot: GameExitSnapshot?, at time: TimeInterval,
                 _ expected: GameExitTracker.Action, stillRunning: Set<WatchedProcess> = [],
                 cleanupAllowed: Bool = true, file: StaticString = #fileID, line: UInt = #line) {

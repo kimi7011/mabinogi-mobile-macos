@@ -553,6 +553,6 @@ if os.environ.get("TEST_OPEN_FAIL"):
 if __name__ == "__main__":
     if sys.platform != "darwin":
         raise SystemExit("These tests use macOS plutil and PlistBuddy; run on macOS.")
-    for filename in ("build.sh", "media/build.sh", "media/test-video.sh", "install.command", "uninstall.command", "network-settings.sh"):
+    for filename in ("build.sh", "input/test-focus.sh", "media/build.sh", "media/test-video.sh", "install.command", "uninstall.command", "network-settings.sh"):
         subprocess.run(["/bin/bash", "-n", str(PROJECT / filename)], check=True)
     test_network_script(Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None)

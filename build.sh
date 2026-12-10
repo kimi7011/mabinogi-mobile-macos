@@ -35,6 +35,9 @@ if [ ! -f "$vuplex_pe" ]; then
 fi
 cp "$wrapper_pe" "$app/Contents/Resources/cefhelper-wrapper.pe"
 cp "$vuplex_pe" "$app/Contents/Resources/vuplex-wrapper.pe"
+# Rebuild from source so a cached helper cannot silently undo an input fix.
+x86_64-w64-mingw32-gcc -O2 -Wall -Werror -static -s -mwindows -municode \
+    "$project_dir/input/game-focus.c" -o "$app/Contents/Resources/MabinogiFocus.exe"
 bash "$project_dir/media/build.sh"
 cp "$project_dir/Support/media/"{mfplat-native.dll,mfreadwrite-native.dll,Wine-LGPL.txt,SharedTextures-MIT.txt} \
     "$app/Contents/Resources/"

@@ -70,20 +70,36 @@ struct GameExitTracker {
     }
 }
 
+// Reuse the launcher's bottle-specific process snapshot. A temporary gap in
+// observation must not launch a second helper for an already watched game.
+struct GameFocusRecovery {
+    private var lastGame: WatchedProcess?
+
+    mutating func shouldStart(for snapshot: GameExitSnapshot?) -> Bool {
+        guard let games = snapshot?.games, games.count == 1,
+              let game = games.first, game != lastGame else { return false }
+        lastGame = game
+        return true
+    }
+}
+
 final class GameExitMonitor {
     private let processes: GameExitProcesses
     private var tracker: GameExitTracker
     private var timer: Timer?
+    private var focusRecovery = GameFocusRecovery()
 
     init(bottle: NexonBottle, wine: URL) {
         processes = GameExitProcesses(bottle: bottle, wine: wine)
         tracker = GameExitTracker(now: ProcessInfo.processInfo.systemUptime)
     }
 
-    func start(onFinish: @escaping () -> Void) {
+    func start(onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let action = self.tracker.advance(self.processes.snapshot(), now: ProcessInfo.processInfo.systemUptime,
+            let snapshot = self.processes.snapshot()
+            if self.focusRecovery.shouldStart(for: snapshot) { onGame() }
+            let action = self.tracker.advance(snapshot, now: ProcessInfo.processInfo.systemUptime,
                                               hasExited: self.processes.hasExited,
                                               permitsCleanup: self.processes.permitsCleanup)
             switch action {

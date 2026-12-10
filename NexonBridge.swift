@@ -899,6 +899,23 @@ enum Launcher {
                ["--nxl=" + url, bottle.windowsFrontEnd]
     }
 
+    static var focusHelper: URL? { Bundle.main.url(forResource: "MabinogiFocus", withExtension: "exe") }
+
+    static func startFocusRecovery(wine: URL, bottle: NexonBottle) {
+        guard !CommandLine.arguments.contains("--no-focus-recovery"), let helper = focusHelper else { return }
+        let task = Process()
+        task.executableURL = wine
+        task.arguments = ["--bottle", bottle.name, "--scope", "private", "--no-gui",
+                          "--no-wait", "--debugmsg", "-all", helper.path]
+        task.environment = environment(bottle: bottle, inherited: ProcessInfo.processInfo.environment)
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        // The helper follows the Windows game process and exits with it.
+        // A missing or incompatible helper must not interrupt the game.
+        do { try task.run() } catch { NSLog("無法啟動遊戲鍵盤焦點修復程式") }
+    }
+
     static func configureGraphics(wine: URL, bottle: NexonBottle, url: String) throws {
         guard isTaiwanGameURL(url), BottleGraphics.supportsDXMT(wine: wine) else { return }
         try BottleGraphics.applyDXMT(to: bottle)
@@ -1773,7 +1790,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             if Launcher.isTaiwanGameURL(url) {
                 let monitor = GameExitMonitor(bottle: bottle, wine: wine)
                 gameExitMonitor = monitor
-                monitor.start { [weak self] in
+                monitor.start(onGame: {
+                    Launcher.startFocusRecovery(wine: wine, bottle: bottle)
+                }) { [weak self] in
                     self?.gameExitMonitor = nil
                     self?.terminateIfIdle()
                 }
@@ -1836,6 +1855,7 @@ if CommandLine.arguments.contains("--restore-handler") {
 // A local test path that only modifies temporary fixtures.
 if CommandLine.arguments.contains("--self-test") {
     testGameExitTracker()
+    precondition(Launcher.focusHelper != nil, "Missing MabinogiFocus.exe")
     let invalid = ["", "https://example.com", "nxl://play/1\n", "nxl://play/1\t", "nxl://play/1\u{7f}", "nxl:" + String(repeating: "a", count: 32_768)]
     precondition(invalid.allSatisfy { !Launcher.validURL($0) })
     precondition(Launcher.validURL(Launcher.gameURL))
@@ -2112,7 +2132,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(AppRelease.plainNotes("## 更新內容\r\n\n\n- **修正** [說明](https://example.com) `x`\n\n") == "更新內容\n\n• 修正 說明 x")
     precondition(Launcher.appleScriptLiteral("/a \"b\"\\c") == "\"/a \\\"b\\\"\\\\c\"")
     precondition(!AppLocation.isTemporary(URL(fileURLWithPath: NSTemporaryDirectory())))
-    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, compatibility flags, automatic DXMT configuration, video clip recovery, bottle-local Media Foundation install and upgrade, process memory fix, release updates")
+    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, game focus helper, compatibility flags, automatic DXMT configuration, video clip recovery, bottle-local Media Foundation install and upgrade, process memory fix, release updates")
     exit(0)
 }
 if CommandLine.arguments.contains("--check") {
