@@ -7,10 +7,19 @@
 ## 第一次安裝
 
 1. [下載並開啟 CrossOver](https://www.codeweavers.com/crossover/download-links)，選擇試用或啟用授權。建議使用 macOS 14 或更新版本。
-2. [下載台灣版 Nexon Launcher](https://download.nxfs.nexon.com/download-launcher?file=NexonLauncherSetup_TW.exe)。在 CrossOver 選「安裝 → 安裝未列出的應用程式」，選取安裝檔，建立專用的 **Windows 10 64 位元容器**。等 Nexon Launcher 完成首次更新後關閉它，再做下一步。若更新完成後視窗仍是透明的，參考[關閉透明視窗的步驟](docs/advanced.md#nexon-launcher-開啟後是透明視窗)。[CrossOver 圖文指南](https://support.codeweavers.com/getting-started/installing-an-unlisted-application)
+2. [下載台灣版 Nexon Launcher](https://download.nxfs.nexon.com/download-launcher?file=NexonLauncherSetup_TW.exe)。在 CrossOver 選「安裝 → 安裝未列出的應用程式」，選取安裝檔，建立專用的 **Windows 10 64 位元容器**。等 Nexon Launcher 完成首次更新後關閉它，再做下一步。[CrossOver 圖文指南](https://support.codeweavers.com/getting-started/installing-an-unlisted-application)
+   - **容器安裝到一半就卡住**。在 Dock 上對 Nexon Launcher 的圖示按右鍵，選「結束」，等 CrossOver 完成安裝即可。
+   - 若更新完成後視窗仍是透明的，參考[關閉透明視窗的步驟](docs/advanced.md#nexon-launcher-開啟後是透明視窗)。
 3. 打開下載的 DMG，把「瑪奇 Mobile 啟動」拖到「應用程式」，再從「應用程式」開啟。
 4. macOS 若顯示「無法打開」或「無法驗證開發者」，按「完成」，到「系統設定 → 隱私權與安全性」，找到「瑪奇 Mobile 啟動」並選「強制打開」。這只需要做一次。[Apple 支援](https://support.apple.com/zh-tw/102445)
 5. 第一次開啟時依畫面完成：輸入一次管理員密碼套用網路相容設定、選擇容器、允許處理 Nexon 登入連結，然後登入 Nexon 並下載遊戲。
+
+## 第一次進入遊戲
+
+第一次進入遊戲時要先建置繪圖引擎，載入時間會比平常長，請等它完成。
+
+- **一開遊戲就閃退**。在 CrossOver 選取安裝瑪奇的容器，按「結束所有應用程式」，再從「瑪奇 Mobile 啟動」重新進入遊戲。
+- **建置繪圖引擎時閃退**。先重開遊戲。若又閃退，回到 CrossOver 選取同一個容器，取消勾選「高解析度模式」，確認「圖形」已設為 **DXMT**，再重開遊戲。
 
 之後直接開啟「應用程式」裡的 **「瑪奇 Mobile 啟動」**。Nexon 若要求重新登入或下載更新，依它的畫面完成即可。
 
