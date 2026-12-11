@@ -248,6 +248,33 @@ private func testLegacyNexonInvocation() {
     precondition(matches(buffer(for: legacy)))
     precondition(matches(buffer(for: legacy, environment: Launcher.flags)))
     precondition(!matches(buffer(for: compatible)))
+    let play = [bottle.windowsClient] + Launcher.flags + ["--nxl=" + Launcher.gameURL, bottle.windowsFrontEnd, ""]
+    func startup(_ argv: [String], shutdown: Bool = false) -> NexonStartupMember? {
+        buffer(for: argv, environment: ["WINEPREFIX=/fixture/Bottle", "--nxl=" + Launcher.gameURL]).withUnsafeBytes {
+            guard let args = WineProcessArguments($0), args.winePrefix == "/fixture/Bottle" else { return nil }
+            return NexonStartupMember.classify(args, bottle: bottle, allowShutdown: shutdown)
+        }
+    }
+    precondition(startup(play) == .play && startup(legacy) == .busy)
+    for other in ["nxl://login/fixture", "nxl://play/59826?ticket=fixture", "nxl://play/other"] {
+        precondition(startup([bottle.windowsClient] + Launcher.flags + ["--nxl=" + other, bottle.windowsFrontEnd, ""]) == .busy)
+    }
+    for program in ["nexon_runtime.exe", "nexon_updater.exe", "notepad.exe", "MabinogiMobile.exe"] {
+        precondition(startup([program, ""]) == .busy)
+    }
+    precondition(startup([bottle.windowsClient, "--type=renderer", ""]) == .busy)
+    let explorer = #"C:\windows\system32\explorer.exe"#
+    precondition(startup([explorer, "/desktop", ""]) == .service && startup([explorer, "C:\\", ""]) == .busy)
+    let shutdown = ["wineboot.exe", "--end-session", "--shutdown", ""]
+    precondition(startup(shutdown) == .busy && startup(shutdown, shutdown: true) == .service)
+    let server = WatchedProcess(pid: 10, startSeconds: 1, startMicroseconds: 0)
+    let client = WatchedProcess(pid: 11, startSeconds: 2, startMicroseconds: 0)
+    let reused = WatchedProcess(pid: 11, startSeconds: 3, startMicroseconds: 0)
+    let idle = NexonStartupSnapshot(server: server, clients: [client: 3])
+    precondition(idle != NexonStartupSnapshot(server: server, clients: [client: 4]))
+    precondition(NexonStartupSnapshot(server: server).canFinishShutdown(of: idle))
+    precondition(!NexonStartupSnapshot(server: server, clients: [reused: 3]).canFinishShutdown(of: idle))
+    precondition(!NexonStartupSnapshot(server: reused).canFinishShutdown(of: idle))
     precondition(!matches(buffer(for: [bottle.windowsClient, bottle.windowsFrontEnd, Launcher.flags[0]])))
     precondition(!matches(buffer(for: [bottle.windowsClient, "--type=renderer", ""])))
     precondition(!matches(buffer(for: ["nexon_client.exe", bottle.windowsFrontEnd, ""])))

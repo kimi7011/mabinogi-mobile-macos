@@ -107,7 +107,7 @@ struct GameExitSnapshotCache {
 }
 
 final class GameExitMonitor {
-    private let processes: GameExitProcesses
+    let processes: GameExitProcesses
     private var tracker: GameExitTracker
     private var timer: Timer?
     private var focusRecovery = GameFocusRecovery()

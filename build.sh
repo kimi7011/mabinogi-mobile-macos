@@ -62,7 +62,7 @@ case "$arch" in arm64|x86_64) ;; *) echo '不支援此處理器架構。' >&2; e
 /usr/bin/xcrun swiftc -swift-version 5 -O -target "${arch}-apple-macosx12.0" \
     -module-cache-path "$stage/module-cache" -framework AppKit \
     "$stage/main.swift" "$project_dir/ZhuyinRuntime.swift" "$project_dir/GameExitProcesses.swift" "$project_dir/GameExitTracker.swift" \
-    "$project_dir/GameExitTests.swift" -o "$app/Contents/MacOS/NexonBridge"
+    "$project_dir/NexonStartupRecovery.swift" "$project_dir/GameExitTests.swift" -o "$app/Contents/MacOS/NexonBridge"
 icon_file="${MABINOGI_ICON_PATH:-}"
 if [ -n "${MABINOGI_DMG_PATH:-}" ] && [ -z "$icon_file" ]; then
     # Release builds embed the current Taiwan App Store artwork, validated like the App's runtime fetch.

@@ -1332,6 +1332,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     private var handledLaunch = false
     private var jobs: [UUID: Process] = [:]
     private var gameExitMonitor: GameExitMonitor?
+    private var startupRecovery: NexonStartupRecovery?
     private var legacyRestart: UUID?
     private weak var legacyRestartAlertWindow: NSWindow?
     private weak var bottlePickerButton: NSButton?
@@ -1610,6 +1611,10 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
 
     private func launch(_ url: String) {
         let playingTaiwan = Launcher.isTaiwanGameURL(url)
+        // Coalesce repeated clicks during bootstrap. An actual login callback
+        // takes precedence over a pending shutdown or retry.
+        if url == Launcher.gameURL, startupRecovery != nil { return }
+        cancelStartupRecovery()
         if let window = legacyRestartAlertWindow {
             if playingTaiwan { return }
             // Let a login link proceed after dismissing our modal prompt.
@@ -1733,7 +1738,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         return alert.runModal()
     }
 
-    private func runClient(wine: URL, bottle: NexonBottle, url: String) {
+    private func runClient(wine: URL, bottle: NexonBottle, url: String, mayRestart: Bool = true) {
         do {
             try Launcher.configureGraphics(wine: wine, bottle: bottle, url: url)
         } catch {
@@ -1818,7 +1823,26 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                 activeGameWine = (bottle.directory, launchWine)
                 let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine)
                 gameExitMonitor = monitor
-                monitor.start(onGame: {
+                if url == Launcher.gameURL {
+                    let recovery = NexonStartupRecovery(bottle: bottle, wine: launchWine,
+                                                        processes: monitor.processes, mayRestart: mayRestart) { [weak self] result in
+                        guard let self else { return }
+                        self.startupRecovery = nil
+                        switch result {
+                        case .leaveRunning: self.terminateIfIdle()
+                        case .retry:
+                            self.gameExitMonitor?.stop()
+                            self.gameExitMonitor = nil
+                            self.runClient(wine: wine, bottle: bottle, url: Launcher.gameURL, mayRestart: false)
+                        case .failed:
+                            self.fail("Nexon Launcher 仍未開啟遊戲", "請在 CrossOver 選取「\(bottle.name)」容器，確認下載或更新完成後，按「結束所有應用程式」，再從「瑪奇 Mobile 啟動」開啟。")
+                        }
+                    }
+                    startupRecovery = recovery
+                    recovery.start()
+                }
+                monitor.start(onGame: { [weak self] in
+                    self?.cancelStartupRecovery()
                     Launcher.startFocusRecovery(wine: launchWine, bottle: bottle)
                 }) { [weak self] in
                     self?.gameExitMonitor = nil
@@ -1832,8 +1856,13 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func cancelStartupRecovery() {
+        startupRecovery?.cancel()
+        startupRecovery = nil
+    }
+
     private func terminateIfIdle() {
-        if jobs.isEmpty && gameExitMonitor == nil && legacyRestart == nil { NSApp.terminate(nil) }
+        if jobs.isEmpty && gameExitMonitor == nil && legacyRestart == nil && startupRecovery == nil { NSApp.terminate(nil) }
     }
 }
 

@@ -16,30 +16,62 @@ struct GameExitSnapshot {
     }
 }
 
-enum NexonClientInvocation {
-    // KERN_PROCARGS2 contains an exec path, alignment NULs, argc arguments, then environment data.
-    // Compare known bytes in place and never turn an arbitrary argument into a String.
-    static func isLegacy(_ bytes: UnsafeRawBufferPointer, bottle: NexonBottle) -> Bool {
-        let wordSize = MemoryLayout<Int32>.size
-        guard bytes.count > wordSize, bytes[wordSize] == UInt8(ascii: "/") else { return false }
-        var count: Int32 = 0
-        withUnsafeMutableBytes(of: &count) { $0.copyBytes(from: bytes.prefix(wordSize)) }
-        guard count == 3 else { return false }
+// KERN_PROCARGS2 holds the native executable, argv and the environment. Compare
+// command arguments in place; login callbacks can contain credentials.
+struct WineProcessArguments {
+    private let bytes: UnsafeRawBufferPointer
+    private let arguments: [Range<Int>]
+    private let environmentStart: Int
 
-        var cursor = wordSize
+    init?(_ bytes: UnsafeRawBufferPointer) {
+        let word = MemoryLayout<Int32>.size
+        guard bytes.count > word, bytes[word] == UInt8(ascii: "/") else { return nil }
+        var count: Int32 = 0
+        withUnsafeMutableBytes(of: &count) { $0.copyBytes(from: bytes.prefix(word)) }
+        guard (1...4096).contains(count) else { return nil }
+        var cursor = word
         while cursor < bytes.count && bytes[cursor] != 0 { cursor += 1 }
         while cursor < bytes.count && bytes[cursor] == 0 { cursor += 1 }
-        var arguments: [Range<Int>] = []
+        var args: [Range<Int>] = []
         for _ in 0..<count {
             let start = cursor
             while cursor < bytes.count && bytes[cursor] != 0 { cursor += 1 }
-            guard cursor < bytes.count else { return false }
-            arguments.append(start..<cursor)
+            guard cursor < bytes.count else { return nil }
+            args.append(start..<cursor)
             cursor += 1
         }
+        self.bytes = bytes
+        arguments = args
+        environmentStart = cursor
+    }
 
-        return bytes[arguments[0]].elementsEqual(bottle.windowsClient.utf8) &&
-            bytes[arguments[1]].elementsEqual(bottle.windowsFrontEnd.utf8) && arguments[2].isEmpty
+    func matches(_ expected: [String]) -> Bool {
+        arguments.count == expected.count && zip(arguments, expected).allSatisfy { bytes[$0].elementsEqual($1.utf8) }
+    }
+
+    func runs(_ executable: String) -> Bool {
+        bytes[arguments[0]].elementsEqual(executable.utf8)
+    }
+
+    var winePrefix: String? {
+        let key = "WINEPREFIX=".utf8
+        var cursor = environmentStart
+        while cursor < bytes.count {
+            let start = cursor
+            while cursor < bytes.count && bytes[cursor] != 0 { cursor += 1 }
+            let entry = bytes[start..<cursor]
+            if entry.starts(with: key) {
+                return String(bytes: entry.dropFirst(key.count), encoding: .utf8)
+            }
+            cursor += 1
+        }
+        return nil
+    }
+}
+
+enum NexonClientInvocation {
+    static func isLegacy(_ bytes: UnsafeRawBufferPointer, bottle: NexonBottle) -> Bool {
+        WineProcessArguments(bytes)?.matches([bottle.windowsClient, bottle.windowsFrontEnd, ""]) == true
     }
 }
 
@@ -63,6 +95,7 @@ struct GameExitProcesses {
     private let wineEntry: URL
     private let alternateLoader: URL?
     private let wineLoaderFiles: Set<FileIdentity>
+    private let serverFiles: Set<FileIdentity>
     private let userTemporaryDirectory: URL?
     private static let wineNames = ["wine", "wine64", "wine-preloader", "wine64-preloader", "wineloader"]
 
@@ -89,6 +122,8 @@ struct GameExitProcesses {
             Self.wineNames.map { directory.appendingPathComponent($0) }
         }
         wineLoaderFiles = Set(([wineEntry] + loaderPaths + [alternateLoader].compactMap { $0 }).compactMap(Self.regularFileIdentity))
+        let serverEntries = [wine, alternateLoader == nil ? nil : alternateWine].compactMap { $0 }
+        serverFiles = Set(serverEntries.compactMap { Self.regularFileIdentity($0.deletingLastPathComponent().appendingPathComponent("wineserver")) })
         userTemporaryDirectory = Self.systemTemporaryDirectory()
     }
 
@@ -181,17 +216,21 @@ struct GameExitProcesses {
     }
 
     private func isLegacyInvocation(of identity: WatchedProcess) -> Bool {
-        guard isCurrent(identity) else { return false }
+        withArguments(of: identity) { NexonClientInvocation.isLegacy($0, bottle: bottle) } ?? false
+    }
+
+    private func withArguments<T>(of identity: WatchedProcess, _ read: (UnsafeRawBufferPointer) -> T?) -> T? {
+        guard isCurrent(identity) else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, identity.pid]
         var count = 0
-        guard sysctl(&mib, 3, nil, &count, nil, 0) == 0, (1...1_048_576).contains(count) else { return false }
+        guard sysctl(&mib, 3, nil, &count, nil, 0) == 0, (1...1_048_576).contains(count) else { return nil }
         var bytes = [UInt8](repeating: 0, count: count)
         return bytes.withUnsafeMutableBytes { buffer in
-            guard let pointer = buffer.baseAddress else { return false }
+            guard let pointer = buffer.baseAddress else { return nil }
             defer { _ = memset_s(pointer, buffer.count, 0, buffer.count) }
             guard sysctl(&mib, 3, pointer, &count, nil, 0) == 0, (1...buffer.count).contains(count),
-                  isCurrent(identity) else { return false }
-            return NexonClientInvocation.isLegacy(UnsafeRawBufferPointer(start: pointer, count: count), bottle: bottle)
+                  isCurrent(identity) else { return nil }
+            return read(UnsafeRawBufferPointer(start: pointer, count: count))
         }
     }
 
@@ -334,5 +373,73 @@ struct GameExitProcesses {
         }
         guard path.hasPrefix("/") else { return nil }
         return canonical(URL(fileURLWithPath: path, isDirectory: true))
+    }
+}
+
+extension GameExitProcesses {
+    // A Wine process can be blocked before mapping its Windows EXE or registering
+    // with Launch Services. Identify it by the native loader and its Wine prefix.
+    func startupSnapshot(allowShutdown: Bool = false) -> NexonStartupSnapshot? {
+        guard permitsCleanup(), let pids = Self.userPIDs() else { return nil }
+        var result = NexonStartupSnapshot()
+        for pid in pids {
+            guard let host = Self.hostExecutable(of: pid) else { continue }
+            let isServer = host.lastPathComponent == "wineserver"
+            guard isServer || isWineHost(host) || host.pathExtension.lowercased() == "exe" ||
+                    host.deletingLastPathComponent().lastPathComponent.hasPrefix("winetemp-") ||
+                    Self.wineNames.contains(host.lastPathComponent) else { continue }
+            guard case let .running(uid, identity) = Self.status(of: pid), uid == getuid() else { continue }
+            let member: NexonStartupMember? = withArguments(of: identity) { bytes in
+                guard let args = WineProcessArguments(bytes), let prefix = args.winePrefix,
+                      prefix.hasPrefix("/") else { return nil }
+                guard Self.canonical(URL(fileURLWithPath: prefix)).path == bottleDirectory.path else { return .elsewhere }
+                if isServer {
+                    guard let file = Self.regularFileIdentity(host), serverFiles.contains(file) else { return .busy }
+                    return .server
+                }
+                guard isWineHost(host) else { return .busy }
+                return NexonStartupMember.classify(args, bottle: bottle, allowShutdown: allowShutdown)
+            }
+            if hasExited(identity) { continue }
+            switch member {
+            case .elsewhere, .service: continue
+            case .server:
+                guard result.server == nil else { return nil }
+                result.server = identity
+            case .play:
+                guard Self.workingDirectory(of: pid)?.path == Self.canonical(bottle.clientDirectory).path,
+                      let cpu = Self.cpuTime(of: pid), isCurrent(identity) else { return nil }
+                result.clients[identity] = cpu
+            case .busy, nil: return nil
+            }
+        }
+        guard result.clients.isEmpty || result.server != nil else { return nil }
+        if !result.clients.isEmpty {
+            let owners = Set(result.clients.keys.map(\.pid))
+            // Include minimized, hidden and other-Space windows. Only metadata is read.
+            guard let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]], !windows.contains(where: {
+                        ($0[kCGWindowLayer as String] as? Int) == 0 &&
+                        owners.contains($0[kCGWindowOwnerPID as String] as? pid_t ?? -1)
+                    }) else { return nil }
+        }
+        return result
+    }
+
+    private static func userPIDs() -> [pid_t]? {
+        let type = UInt32(PROC_UID_ONLY), stride = MemoryLayout<pid_t>.stride
+        let estimate = proc_listpids(type, getuid(), nil, 0)
+        guard estimate > 0 else { return nil }
+        var pids = [pid_t](repeating: 0, count: Int(estimate) / stride + 64)
+        let count = pids.withUnsafeMutableBytes { proc_listpids(type, getuid(), $0.baseAddress, Int32($0.count)) }
+        guard count > 0, Int(count) < pids.count * stride, Int(count).isMultiple(of: stride) else { return nil }
+        return pids.prefix(Int(count) / stride).filter { $0 > 0 }
+    }
+
+    private static func cpuTime(of pid: pid_t) -> UInt64? {
+        var task = proc_taskinfo()
+        let size = Int32(MemoryLayout.size(ofValue: task))
+        guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, size) == size else { return nil }
+        return task.pti_total_user + task.pti_total_system
     }
 }

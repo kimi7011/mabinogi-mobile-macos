@@ -12,6 +12,10 @@
 - **App 圖示是空白的**。官方圖示會在第一次開啟時從台灣 App Store 下載並套用；當時沒有網路的話，下次開啟會再試。[台灣 App Store](https://apps.apple.com/tw/app/id6759030432)
 - **自動更新失敗**。可以先用目前版本繼續遊玩，或從 [GitHub Releases](https://github.com/kimi7011/mabinogi-mobile-macos/releases/latest) 下載新版 DMG，拖到「應用程式」取代舊版。App 放在無法寫入的資料夾時無法自動更新。
 
+## 按了啟動後沒有視窗
+
+如果按了啟動，遊戲和 Nexon 視窗都沒出現，先等約一分鐘。啟動器會檢查瑪奇專用容器裡是否只剩卡住的啟動程序，確認後會結束該容器，再自動開啟遊戲一次。若遊戲、登入視窗、更新程式或其他 Windows 應用程式正在執行，會讓它們繼續。
+
 ## Nexon Launcher 開啟後是透明視窗
 
 從 CrossOver 的 Nexon 捷徑開啟時，可能先看到「Loading Nexon Launcher」，接著視窗變透明。舊視窗還在時，Nexon 會把第二次啟動交給同一個程序，這時再點一次也可能仍然透明。
