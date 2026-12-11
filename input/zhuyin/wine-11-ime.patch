@@ -1,0 +1,32 @@
+--- a/dlls/imm32/ime.c
++++ b/dlls/imm32/ime.c
+@@ -507,3 +507,14 @@
+ {
+-    TRACE( "himc %p, flag %#x stub!\n", himc, flag );
++    INPUTCONTEXT *ctx;
++
++    TRACE( "himc %p, flag %#x\n", himc, flag );
++    if (!flag && ime_set_composition_status( himc, FALSE ) == WM_IME_ENDCOMPOSITION)
++    {
++        if ((ctx = ImmLockIMC( himc )))
++        {
++            input_context_set_comp_str( ctx, NULL, 0 );
++            ImmUnlockIMC( himc );
++        }
++        ime_send_message( himc, WM_IME_ENDCOMPOSITION, 0, 0 );
++    }
+     return TRUE;
+@@ -593,3 +604,3 @@
+         {
+-            TRANSMSG msg = {.message = WM_IME_KEYDOWN, .wParam = vkey, .lParam = vsc};
++            TRANSMSG msg = {.message = WM_IME_KEYDOWN, .wParam = vkey, .lParam = MAKELPARAM( 1, vsc )};
+             msgs->TransMsg[count++] = msg;
+@@ -640,4 +651,6 @@
+         WCHAR wparam = comp && comp_len >= sizeof(WCHAR) ? *(WCHAR *)comp : 0;
+-        input_context_set_comp_str( ctx, comp, comp_len / sizeof(WCHAR) );
+-        if ((msg = ime_set_composition_status( himc, TRUE ))) ime_send_message( himc, msg, 0, 0 );
++        UINT len = comp ? comp_len / sizeof(WCHAR) : 0;
++        while (len && !((const WCHAR *)comp)[len - 1]) --len;
++        input_context_set_comp_str( ctx, comp, len );
++        if ((msg = ime_set_composition_status( himc, len != 0 ))) ime_send_message( himc, msg, 0, 0 );
+         ime_send_message( himc, WM_IME_COMPOSITION, wparam, flags );

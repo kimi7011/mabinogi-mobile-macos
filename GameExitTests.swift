@@ -1,6 +1,56 @@
 import Darwin
 import Foundation
 
+func testZhuyinRuntime() {
+    let fm = FileManager.default
+    let payload = Bundle.main.url(forResource: "WineIME", withExtension: "dll")!
+    precondition((try? AppRelease.sha256(of: payload)) == ZhuyinRuntime.patchedHash)
+    let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let root = temp.appendingPathComponent("CrossOver.app/Contents/SharedSupport/CrossOver")
+    let wine = root.appendingPathComponent("bin/wine")
+    let cache = temp.appendingPathComponent("private cache")
+    let relative = "lib/wine/x86_64-windows/imm32.dll"
+    do {
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: temp) }
+        let info = root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
+        func version(_ build: String) throws {
+            let data = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": Launcher.crossOverID,
+                "CFBundleVersion": build], format: .xml, options: 0)
+            try data.write(to: info)
+        }
+        for name in ["bin/wine", "lib/wine/x86_64-unix/wine", "lib/wine/x86_64-windows/kernelbase.dll", relative] {
+            let file = root.appendingPathComponent(name)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: file)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        try version(ZhuyinRuntime.build)
+        precondition(ZhuyinRuntime.installation(for: wine, in: cache) == nil)
+        // Exercise the real supported DLL when CrossOver is installed, using
+        // only temporary files. No Wine or game process is started here.
+        guard let installed = Launcher.wineURL(), ZhuyinRuntime.installation(for: installed) != nil else { return }
+        let original = installed.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(relative)
+        try Data(contentsOf: original).write(to: root.appendingPathComponent(relative))
+        try version("other")
+        precondition(ZhuyinRuntime.installation(for: wine, in: cache) == nil)
+        try version(ZhuyinRuntime.build)
+        let install = ZhuyinRuntime.installation(for: wine, in: cache)!
+        precondition(!install.ready())
+        _ = try ZhuyinRuntime.prepare(install, payload: payload)
+        let cached = install.target.appendingPathComponent(relative)
+        let inode = try fm.attributesOfItem(atPath: cached.path)[.systemFileNumber] as! NSNumber
+        _ = try ZhuyinRuntime.prepare(install, payload: payload)
+        let next = try fm.attributesOfItem(atPath: cached.path)[.systemFileNumber] as! NSNumber
+        precondition(install.ready() && inode == next)
+        let damaged = Data("damaged".utf8)
+        try damaged.write(to: cached)
+        precondition(!install.ready())
+        _ = try ZhuyinRuntime.prepare(install, payload: payload)
+        precondition(install.ready() && fm.contentsEqual(atPath: original.path, andPath: root.appendingPathComponent(relative).path))
+    } catch { preconditionFailure("Wine IME fixture: \(error)") }
+}
+
 func testGameExitTracker() {
     testLegacyNexonInvocation()
     let game = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 1)

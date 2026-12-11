@@ -61,16 +61,26 @@ struct GameExitProcesses {
     private let bottleDirectory: URL
     private let wineRoots: [URL]
     private let wineEntry: URL
+    private let alternateLoader: URL?
     private let wineLoaderFiles: Set<FileIdentity>
     private let userTemporaryDirectory: URL?
     private static let wineNames = ["wine", "wine64", "wine-preloader", "wine64-preloader", "wineloader"]
 
-    init(bottle: NexonBottle, wine: URL) {
+    init(bottle: NexonBottle, wine: URL, alternateWine: URL? = nil) {
         self.bottle = bottle
         bottleDirectory = Self.canonical(bottle.directory)
         let crossOver = wine.deletingLastPathComponent().deletingLastPathComponent()
         wineRoots = ["lib/wine", "lib64/wine"].map { Self.canonical(crossOver.appendingPathComponent($0)) }
         wineEntry = Self.canonical(wine)
+        let loader = "lib/wine/x86_64-unix/wine"
+        alternateLoader = alternateWine.flatMap { entry in
+            let other = Self.canonical(entry.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(loader))
+            guard other != Self.canonical(crossOver.appendingPathComponent(loader)),
+                  Self.regularFileIdentity(other) != nil,
+                  FileManager.default.contentsEqual(atPath: other.path, andPath: crossOver.appendingPathComponent(loader).path)
+            else { return nil }
+            return other
+        }
         let loaderDirectories = wineRoots.flatMap { root in
             let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
             return [root] + children.filter { $0.lastPathComponent.hasSuffix("-unix") && Self.isWithin(Self.canonical($0), root) }
@@ -78,7 +88,7 @@ struct GameExitProcesses {
         let loaderPaths = loaderDirectories.flatMap { directory in
             Self.wineNames.map { directory.appendingPathComponent($0) }
         }
-        wineLoaderFiles = Set(([wineEntry] + loaderPaths).compactMap(Self.regularFileIdentity))
+        wineLoaderFiles = Set(([wineEntry] + loaderPaths + [alternateLoader].compactMap { $0 }).compactMap(Self.regularFileIdentity))
         userTemporaryDirectory = Self.systemTemporaryDirectory()
     }
 
@@ -222,7 +232,7 @@ struct GameExitProcesses {
     }
 
     private func isWineHost(_ host: URL) -> Bool {
-        if host.path == wineEntry.path ||
+        if host.path == wineEntry.path || host.path == alternateLoader?.path ||
             (Self.wineNames.contains(host.lastPathComponent) && wineRoots.contains(where: { Self.isWithin(host, $0) })) {
             return true
         }

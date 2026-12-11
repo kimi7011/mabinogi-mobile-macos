@@ -89,8 +89,8 @@ final class GameExitMonitor {
     private var timer: Timer?
     private var focusRecovery = GameFocusRecovery()
 
-    init(bottle: NexonBottle, wine: URL) {
-        processes = GameExitProcesses(bottle: bottle, wine: wine)
+    init(bottle: NexonBottle, wine: URL, alternateWine: URL? = nil) {
+        processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: alternateWine)
         tracker = GameExitTracker(now: ProcessInfo.processInfo.systemUptime)
     }
 

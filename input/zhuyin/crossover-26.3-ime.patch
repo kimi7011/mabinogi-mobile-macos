@@ -1,0 +1,49 @@
+--- a/dlls/imm32/ime.c
++++ b/dlls/imm32/ime.c
+@@ -513,6 +513,7 @@
+         if ((ctx = ImmLockIMC( himc )))
+         {
+             input_context_set_comp_str( ctx, NULL, 0 );
++            NtUserNotifyIMEStatus( ctx->hWnd, FALSE );
+             ImmUnlockIMC( himc );
+         }
+         ime_send_message( himc, WM_IME_ENDCOMPOSITION, 0, 0 );
+@@ -652,7 +653,11 @@
+         UINT len = comp ? comp_len / sizeof(WCHAR) : 0;
+         while (len && !((const WCHAR *)comp)[len - 1]) --len;
+         input_context_set_comp_str( ctx, comp, len );
+-        if ((msg = ime_set_composition_status( himc, len != 0 ))) ime_send_message( himc, msg, 0, 0 );
++        if ((msg = ime_set_composition_status( himc, len != 0 )))
++        {
++            if (msg == WM_IME_ENDCOMPOSITION) NtUserNotifyIMEStatus( ctx->hWnd, FALSE );
++            ime_send_message( himc, msg, 0, 0 );
++        }
+         ime_send_message( himc, WM_IME_COMPOSITION, wparam, flags );
+     }
+ 
+@@ -714,7 +719,13 @@
+                 compstr->dwResultClauseOffset = tmp.dwCompClauseOffset;
+                 ImmUnlockIMCC( ctx->hCompStr );
+ 
+-                if (tmp.dwCompStrLen) flags |= GCS_RESULTSTR;
++                if (tmp.dwCompStrLen)
++                {
++                    /* The application accepted this preedit. Discard the matching host preedit
++                     * before delivering its result so that it cannot be committed again. */
++                    NtUserNotifyIMEStatus( ctx->hWnd, FALSE );
++                    flags |= GCS_RESULTSTR;
++                }
+                 if (tmp.dwCompClauseLen) flags |= GCS_RESULTCLAUSE;
+                 if (flags) ime_send_message( himc, WM_IME_COMPOSITION, wchr, flags );
+             }
+@@ -724,7 +735,10 @@
+         case CPS_CANCEL:
+             input_context_set_comp_str( ctx, NULL, 0 );
+             if ((msg = ime_set_composition_status( himc, FALSE )))
++            {
++                if (index == CPS_CANCEL) NtUserNotifyIMEStatus( ctx->hWnd, FALSE );
+                 ime_send_message( himc, msg, 0, 0 );
++            }
+             break;
+         default:
+             FIXME( "himc %p, action %#lx, index %#lx, value %#lx stub!\n", himc, action, index, value );

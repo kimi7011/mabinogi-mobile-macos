@@ -27,6 +27,8 @@
 
 每次開啟時（最多每小時一次）會檢查 GitHub 上的最新版本。有新版會顯示更新內容，按「立即更新」即可自動下載、核對 SHA-256、替換並重新開啟；也可以選「稍後」或「略過此版本」。CrossOver 容器、登入與設定都會保留。
 
+若用 macOS 內建繁體注音時，選好的字會重複出現在遊戲聊天欄，請先關閉遊戲與 Nexon Launcher，再更新到 v0.1.34 或更新版本。使用 CrossOver 26.3.0.39832 時，從「瑪奇 Mobile 啟動」重開原容器就會套用。[繁體注音與 Enter 說明](docs/advanced.md#繁體注音選字後聊天欄重複出現同一段文字)
+
 [疑難排解與移除](docs/advanced.md) · [SHA-256](https://github.com/kimi7011/mabinogi-mobile-macos/releases/latest/download/SHA256SUMS.txt) · [回報問題](https://github.com/kimi7011/mabinogi-mobile-macos/issues)
 
 ## 從 ZIP 或 Homebrew 版改用 DMG

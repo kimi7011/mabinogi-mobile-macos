@@ -32,6 +32,18 @@ if [ -d "$app" ]; then
         mkdir -p "$HOME/.Trash"
         trash_dir="$(mktemp -d "$HOME/.Trash/MabinogiMobileMac.XXXXXX")"
         mv "$app" "$trash_dir/瑪奇 Mobile 啟動.app"
+        cache="$HOME/Library/Caches/io.github.kimi7011.mabinogi-mobile-macos/wine-ime"
+        if [ -d "$cache" ] && [ ! -L "$cache" ]; then
+            in_use=false
+            for loader in "$cache"/*/lib/wine/x86_64-unix/wine; do
+                if [ -f "$loader" ] && /usr/sbin/lsof -t "$loader" >/dev/null 2>&1; then in_use=true; break; fi
+            done
+            if "$in_use"; then
+                echo '遊戲容器正在使用注音快取，已保留在原處。'
+            else
+                mv "$cache" "$trash_dir/wine-ime"
+            fi
+        fi
         echo '啟動 App 已移到垃圾桶。'
     else
         echo '同名 App 不屬於此版本，已保留。'

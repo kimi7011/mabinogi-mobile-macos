@@ -35,6 +35,16 @@
 - **按 C 開啟「戰鬥技能」後，示範影片歪斜或出現綠線**。請完全退出遊戲與 Nexon Launcher，再用更新後的「瑪奇 Mobile 啟動」開啟原容器。不用刪除影片或重裝遊戲。若仍有異常，請附技能名稱、macOS 和 CrossOver 版本，以及遮蔽個人資料的截圖。
 - **主畫面綠框宣傳空白**。啟動器會嘗試續傳中斷的預告片，並讓 Unity 在 DXMT 下取得可分享的影片影格。若舊程序尚未結束，請在 CrossOver 對該容器選「結束所有應用程式」，再用啟動器重開。
 
+### 繁體注音選字後，聊天欄重複出現同一段文字
+
+用 macOS 內建「注音」打好「你好」，選字後切到桌面再回遊戲，有時會變成「你好你好你好」。v0.1.34 已修正這個問題。先關閉遊戲與 Nexon Launcher，更新後從「瑪奇 Mobile 啟動」開啟原本的容器即可。
+
+候選字視窗還開著時，按 Enter 會先選字。字下方還有底線時，再按一次確認組字。等底線消失後按 Enter，才會送出聊天訊息。
+
+這項修正適用於 **CrossOver 26.3.0.39832**。第一次開啟時，啟動器會在使用者的快取裡準備台服使用的 Wine 副本，之後會沿用。其他 CrossOver 版本會使用原本的輸入元件。如需比較更新前後的情況，關閉遊戲與 Nexon 後執行 `open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-zhuyin`，即可在這次啟動使用原本的元件。
+
+若仍會重複，請附上 macOS 版本、Mac 型號與晶片、CrossOver 和啟動器版本、輸入法全名，以及從打字到發生重複的按鍵順序。例如打了哪個詞、用數字鍵或 Enter 選字、有沒有切到其他視窗，以及最後聊天欄出現幾份。截圖請遮蔽角色與帳號資訊。
+
 ### 打字後按 Enter 沒反應，切到桌面再回來才正常
 
 請完全關閉遊戲與 Nexon Launcher，再從「瑪奇 Mobile 啟動」開啟。當台服遊戲主視窗仍在前景，卻持續失去 Windows 鍵盤焦點時，啟動器附帶的 `MabinogiFocus.exe` 會在原容器內嘗試恢復焦點。已經被忽略的按鍵不會重送，請稍等約一秒再按 Enter。使用中文輸入法時，先確認選字已完成。
@@ -65,6 +75,8 @@ python3 test.py 'dist/瑪奇 Mobile 啟動.app'
 
 安裝 CrossOver 後，可執行 `bash input/test-focus.sh 'dist/瑪奇 Mobile 啟動.app'`。測試使用獨立的臨時容器和 Win32 測試視窗，驗證停用輸入框後 Enter 變成系統按鍵、切換視窗後恢復，以及修復程式在不切換視窗時的效果。這項測試不需登入遊戲，也無法涵蓋所有輸入法的選字行為。
 
+聊天輸入元件會從 CodeWeavers 公開的 CrossOver 26.3.0 原始碼建置。原始碼來源、重建方式和臨時容器的組字測試請見[繁體注音輸入元件](../input/zhuyin/BUILDING.md)。
+
 若已安裝 CrossOver 和支援 libx264 的 FFmpeg，可執行 `bash media/test-video.sh 'dist/瑪奇 Mobile 啟動.app'`。測試會建立臨時容器，用 466×310、1280×852 和 480×270 三種無聲黑白條紋影片，逐列檢查影格位置及 DXGI 共享控制代碼。測試不需登入遊戲。
 
 本機建置可設定 `MABINOGI_ICON_PATH` 指定 `.icns` 圖示。建置發行版（設定 `MABINOGI_DMG_PATH`）時若未指定，會自動下載台灣 App Store 目前的瑪奇 Mobile 圖示，內建到 App 並設為 DMG 卷宗圖示。回報問題時請附 macOS 和 CrossOver 版本，以及出錯的步驟。請遮蔽帳號和登入資訊。
@@ -78,5 +90,5 @@ python3 test.py 'dist/瑪奇 Mobile 啟動.app'
    out="$(mktemp -d)"; MABINOGI_DMG_PATH="$out/release" bash build.sh "$out"
    ```
 
-3. 在 GitHub 建立 Release，標籤必須是 `v` 加上同一個版本號（例如 `v0.1.30`），不要勾選 pre-release。上傳 `MabinogiMobileMac.dmg` 與 `SHA256SUMS.txt` 兩個檔案，檔名不可更改。Release 說明會顯示在使用者的更新視窗。
+3. 在 GitHub 建立 Release，標籤必須是 `v` 加上同一個版本號（例如 `v0.1.34`），不要勾選 pre-release。上傳安裝用的 `MabinogiMobileMac.dmg` 與 `SHA256SUMS.txt`，檔名不可更改。另附本版輸入元件的 `Mabinogi-Wine-IME-source.tar.gz`。Release 說明會顯示在使用者的更新視窗。
 4. 發布後，已安裝的使用者下次開啟 App（最多每小時檢查一次）就會看到更新提示。

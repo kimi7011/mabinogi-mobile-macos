@@ -39,6 +39,10 @@ cp "$vuplex_pe" "$app/Contents/Resources/vuplex-wrapper.pe"
 x86_64-w64-mingw32-gcc -O2 -Wall -Werror -static -s -mwindows -municode \
     "$project_dir/input/game-focus.c" -o "$app/Contents/Resources/MabinogiFocus.exe"
 bash "$project_dir/media/build.sh"
+bash "$project_dir/input/zhuyin/build.sh"
+cp "$project_dir/Support/ime/imm32.dll" "$app/Contents/Resources/WineIME.dll"
+cp "$project_dir/Support/ime/SHA256SUMS" "$app/Contents/Resources/WineIME-SHA256.txt"
+cp "$project_dir/input/zhuyin/"{wine-11-ime,crossover-26.3-ime}.patch "$app/Contents/Resources/"
 cp "$project_dir/Support/media/"{mfplat-native.dll,mfreadwrite-native.dll,Wine-LGPL.txt,SharedTextures-MIT.txt} \
     "$app/Contents/Resources/"
 cp "$project_dir/network-settings.sh" "$app/Contents/Resources/network-settings.sh"
@@ -57,7 +61,7 @@ arch="$(/usr/bin/uname -m)"
 case "$arch" in arm64|x86_64) ;; *) echo '不支援此處理器架構。' >&2; exit 1 ;; esac
 /usr/bin/xcrun swiftc -swift-version 5 -O -target "${arch}-apple-macosx12.0" \
     -module-cache-path "$stage/module-cache" -framework AppKit \
-    "$stage/main.swift" "$project_dir/GameExitProcesses.swift" "$project_dir/GameExitTracker.swift" \
+    "$stage/main.swift" "$project_dir/ZhuyinRuntime.swift" "$project_dir/GameExitProcesses.swift" "$project_dir/GameExitTracker.swift" \
     "$project_dir/GameExitTests.swift" -o "$app/Contents/MacOS/NexonBridge"
 icon_file="${MABINOGI_ICON_PATH:-}"
 if [ -n "${MABINOGI_DMG_PATH:-}" ] && [ -z "$icon_file" ]; then

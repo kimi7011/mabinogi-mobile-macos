@@ -1327,6 +1327,7 @@ enum OfficialIcon {
 }
 
 final class NexonBridge: NSObject, NSApplicationDelegate {
+    private var activeGameWine: (bottle: URL, wine: URL)?
     private var receivedURL = false
     private var handledLaunch = false
     private var jobs: [UUID: Process] = [:]
@@ -1626,6 +1627,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             // A new play request takes precedence over closing a previous launcher window.
             gameExitMonitor?.stop()
             gameExitMonitor = nil
+            activeGameWine = nil
         }
         guard let wine = Launcher.wineURL() else {
             fail("找不到 CrossOver", "請從 CodeWeavers 官網下載並安裝 CrossOver。完成 CrossOver 的首次設定後，再開啟「瑪奇 Mobile 啟動」。",
@@ -1655,7 +1657,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     private func startClient(wine: URL, bottle: NexonBottle, url: String) {
         guard legacyRestart == nil else { return }
         if Launcher.isTaiwanGameURL(url), jobs.isEmpty {
-            let processes = GameExitProcesses(bottle: bottle, wine: wine)
+            let runtime = ZhuyinRuntime.installation(for: wine)
+            let cachedWine = runtime.flatMap { $0.ready() ? $0.wine : nil }
+            let processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: cachedWine)
             if let old = processes.legacyLauncher() {
                 offerLegacyRestart(old, processes: processes, wine: wine, bottle: bottle, url: url)
                 return
@@ -1761,8 +1765,31 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             fail("無法套用其他玩家顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 與 CrossOver 的 Wine 目錄可寫入，再重新開啟。\n\n\(error.localizedDescription)")
             return
         }
+        let playing = Launcher.isTaiwanGameURL(url)
+        var launchWine = wine
+        if playing, !CommandLine.arguments.contains("--no-zhuyin"),
+           let runtime = ZhuyinRuntime.installation(for: wine) {
+            do {
+                guard let payload = Bundle.main.url(forResource: "WineIME", withExtension: "dll") else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                launchWine = try ZhuyinRuntime.prepare(runtime, payload: payload)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "無法準備繁體注音修正"
+                alert.informativeText = "請確認 Mac 有足夠的可用空間，或使用原本的 CrossOver 輸入設定繼續。\n\n\(error.localizedDescription)"
+                alert.addButton(withTitle: "繼續開啟遊戲")
+                alert.addButton(withTitle: "取消")
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertFirstButtonReturn else { terminateIfIdle(); return }
+            }
+        } else if !playing, URL(string: url)?.host?.lowercased() != "play", activeGameWine?.bottle == bottle.directory,
+                  let session = activeGameWine {
+            // The browser can return an authentication URL while Nexon is waiting.
+            launchWine = session.wine
+        }
         let id = UUID(), task = Process()
-        task.executableURL = wine
+        task.executableURL = launchWine
         task.arguments = Launcher.arguments(bottle: bottle, url: url)
         task.environment = Launcher.environment(
             bottle: bottle,
@@ -1787,13 +1814,15 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         do {
             jobs[id] = task
             try task.run()
-            if Launcher.isTaiwanGameURL(url) {
-                let monitor = GameExitMonitor(bottle: bottle, wine: wine)
+            if playing {
+                activeGameWine = (bottle.directory, launchWine)
+                let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine)
                 gameExitMonitor = monitor
                 monitor.start(onGame: {
-                    Launcher.startFocusRecovery(wine: wine, bottle: bottle)
+                    Launcher.startFocusRecovery(wine: launchWine, bottle: bottle)
                 }) { [weak self] in
                     self?.gameExitMonitor = nil
+                    self?.activeGameWine = nil
                     self?.terminateIfIdle()
                 }
             }
@@ -1854,6 +1883,7 @@ if CommandLine.arguments.contains("--restore-handler") {
 
 // A local test path that only modifies temporary fixtures.
 if CommandLine.arguments.contains("--self-test") {
+    testZhuyinRuntime()
     testGameExitTracker()
     precondition(Launcher.focusHelper != nil, "Missing MabinogiFocus.exe")
     let invalid = ["", "https://example.com", "nxl://play/1\n", "nxl://play/1\t", "nxl://play/1\u{7f}", "nxl:" + String(repeating: "a", count: 32_768)]
