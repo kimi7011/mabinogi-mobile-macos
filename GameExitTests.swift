@@ -51,7 +51,53 @@ func testZhuyinRuntime() {
     } catch { preconditionFailure("Wine IME fixture: \(error)") }
 }
 
+private func testGameExitSnapshotCache() {
+    let game = WatchedProcess(pid: 100, startSeconds: 20, startMicroseconds: 1)
+    let launcher = WatchedProcess(pid: 200, startSeconds: 19, startMicroseconds: 1)
+    let newGame = WatchedProcess(pid: game.pid, startSeconds: 20, startMicroseconds: 2)
+    let newLauncher = WatchedProcess(pid: launcher.pid, startSeconds: 19, startMicroseconds: 2)
+    let anotherGame = WatchedProcess(pid: 101, startSeconds: 21, startMicroseconds: 0)
+    let empty = GameExitSnapshot(games: [], launchers: [])
+    let login = GameExitSnapshot(games: [], launchers: [launcher])
+    let gameOnly = GameExitSnapshot(games: [game], launchers: [])
+    let playing = GameExitSnapshot(games: [game], launchers: [launcher])
+    let bothGames = GameExitSnapshot(games: [game, anotherGame], launchers: [launcher])
+    var cache = GameExitSnapshotCache()
+
+    func check(_ time: TimeInterval, live: Set<WatchedProcess>, scan: GameExitSnapshot?,
+               expect: GameExitSnapshot?, refreshed: Bool, line: UInt = #line) {
+        var scans = 0
+        let result = cache.read(now: time, isCurrent: live.contains) { scans += 1; return scan }
+        precondition(scans == (refreshed ? 1 : 0), "Unexpected scan count", file: #fileID, line: line)
+        precondition(result?.games == expect?.games && result?.launchers == expect?.launchers,
+                     "Unexpected snapshot", file: #fileID, line: line)
+    }
+
+    check(0, live: [], scan: nil, expect: nil, refreshed: true)
+    check(1, live: [], scan: empty, expect: empty, refreshed: true)
+    check(2, live: [launcher], scan: login, expect: login, refreshed: true)
+    check(3, live: [game], scan: gameOnly, expect: gameOnly, refreshed: true)
+    // Cache hits do not extend the deadline. Discover later launchers and games at 30 seconds.
+    check(4, live: [game, launcher], scan: playing, expect: gameOnly, refreshed: false)
+    check(32.99, live: [game, anotherGame, launcher], scan: bothGames, expect: gameOnly, refreshed: false)
+    check(33, live: [game, anotherGame, launcher], scan: bothGames, expect: bothGames, refreshed: true)
+    check(34, live: [game, launcher], scan: playing, expect: playing, refreshed: true)
+    let replacedGame = GameExitSnapshot(games: [newGame], launchers: [launcher])
+    check(35, live: [newGame, launcher], scan: replacedGame, expect: replacedGame, refreshed: true)
+    let replacedBoth = GameExitSnapshot(games: [newGame], launchers: [newLauncher])
+    check(36, live: [newGame, newLauncher], scan: replacedBoth, expect: replacedBoth, refreshed: true)
+    // A failed identity check and an inconclusive full scan must discard prior state.
+    check(37, live: [newGame], scan: nil, expect: nil, refreshed: true)
+    check(38, live: [newGame, newLauncher], scan: replacedBoth, expect: replacedBoth, refreshed: true)
+    let idle = GameExitSnapshot(games: [], launchers: [newLauncher])
+    check(39, live: [newLauncher], scan: idle, expect: idle, refreshed: true)
+    check(40, live: [newLauncher], scan: idle, expect: idle, refreshed: true)
+    check(41, live: [], scan: empty, expect: empty, refreshed: true)
+    check(42, live: [], scan: empty, expect: empty, refreshed: true)
+}
+
 func testGameExitTracker() {
+    testGameExitSnapshotCache()
     testLegacyNexonInvocation()
     let game = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 1)
     let replacement = WatchedProcess(pid: 102, startSeconds: 110, startMicroseconds: 1)

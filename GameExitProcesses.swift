@@ -175,7 +175,7 @@ struct GameExitProcesses {
         }
     }
 
-    private func isCurrent(_ identity: WatchedProcess) -> Bool {
+    func isCurrent(_ identity: WatchedProcess) -> Bool {
         guard case let .running(uid, live) = Self.status(of: identity.pid) else { return false }
         return uid == getuid() && live == identity
     }

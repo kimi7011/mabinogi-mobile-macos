@@ -83,11 +83,35 @@ struct GameFocusRecovery {
     }
 }
 
+struct GameExitSnapshotCache {
+    private var playing: GameExitSnapshot?
+    private var nextFullScan: TimeInterval = 0
+
+    mutating func read(now: TimeInterval, isCurrent: (WatchedProcess) -> Bool,
+                       refresh: () -> GameExitSnapshot?) -> GameExitSnapshot? {
+        if let playing, now < nextFullScan,
+           playing.games.allSatisfy(isCurrent), playing.launchers.allSatisfy(isCurrent) {
+            return playing
+        }
+
+        let fresh = refresh()
+        if let fresh, !fresh.games.isEmpty {
+            playing = fresh
+            nextFullScan = now + 30
+        } else {
+            // Login, uncertain snapshots, and exit cleanup always need a live scan.
+            playing = nil
+        }
+        return fresh
+    }
+}
+
 final class GameExitMonitor {
     private let processes: GameExitProcesses
     private var tracker: GameExitTracker
     private var timer: Timer?
     private var focusRecovery = GameFocusRecovery()
+    private var snapshotCache = GameExitSnapshotCache()
 
     init(bottle: NexonBottle, wine: URL, alternateWine: URL? = nil) {
         processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: alternateWine)
@@ -97,7 +121,9 @@ final class GameExitMonitor {
     func start(onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let snapshot = self.processes.snapshot()
+            let snapshot = self.snapshotCache.read(now: ProcessInfo.processInfo.systemUptime,
+                                                   isCurrent: self.processes.isCurrent,
+                                                   refresh: self.processes.snapshot)
             if self.focusRecovery.shouldStart(for: snapshot) { onGame() }
             let action = self.tracker.advance(snapshot, now: ProcessInfo.processInfo.systemUptime,
                                               hasExited: self.processes.hasExited,
