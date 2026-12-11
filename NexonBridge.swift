@@ -1662,7 +1662,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     private func startClient(wine: URL, bottle: NexonBottle, url: String) {
         guard legacyRestart == nil else { return }
         if Launcher.isTaiwanGameURL(url), jobs.isEmpty {
-            let runtime = ZhuyinRuntime.installation(for: wine)
+            let runtime = ZhuyinRuntime.installation(for: wine, useInput: !CommandLine.arguments.contains("--no-zhuyin"))
             let cachedWine = runtime.flatMap { $0.ready() ? $0.wine : nil }
             let processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: cachedWine)
             if let old = processes.legacyLauncher() {
@@ -1772,17 +1772,15 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         }
         let playing = Launcher.isTaiwanGameURL(url)
         var launchWine = wine
-        if playing, !CommandLine.arguments.contains("--no-zhuyin"),
-           let runtime = ZhuyinRuntime.installation(for: wine) {
+        var dockSession: String?
+        if playing, let runtime = ZhuyinRuntime.installation(for: wine, useInput: !CommandLine.arguments.contains("--no-zhuyin")) {
             do {
-                guard let payload = Bundle.main.url(forResource: "WineIME", withExtension: "dll") else {
-                    throw CocoaError(.fileNoSuchFile)
-                }
-                launchWine = try ZhuyinRuntime.prepare(runtime, payload: payload)
+                launchWine = try ZhuyinRuntime.prepare(runtime)
+                if runtime.modules.contains(.dock) { dockSession = bottle.directory.resolvingSymlinksInPath().path }
             } catch {
                 let alert = NSAlert()
-                alert.messageText = "無法準備繁體注音修正"
-                alert.informativeText = "請確認 Mac 有足夠的可用空間，或使用原本的 CrossOver 輸入設定繼續。\n\n\(error.localizedDescription)"
+                alert.messageText = "無法準備台服相容元件"
+                alert.informativeText = "請確認 Mac 有足夠的可用空間，或使用原本的 CrossOver 設定繼續。\n\n\(error.localizedDescription)"
                 alert.addButton(withTitle: "繼續開啟遊戲")
                 alert.addButton(withTitle: "取消")
                 NSApp.activate(ignoringOtherApps: true)
@@ -1800,6 +1798,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             bottle: bottle,
             inherited: ProcessInfo.processInfo.environment,
             taiwanVideoFix: Launcher.isTaiwanGameURL(url))
+        task.environment?["MABINOGI_DOCK_SESSION"] = dockSession
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         task.terminationHandler = { [weak self] finishedTask in
@@ -1821,7 +1820,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             try task.run()
             if playing {
                 activeGameWine = (bottle.directory, launchWine)
-                let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine)
+                let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine, dockSession: dockSession)
                 gameExitMonitor = monitor
                 if url == Launcher.gameURL {
                     let recovery = NexonStartupRecovery(bottle: bottle, wine: launchWine,

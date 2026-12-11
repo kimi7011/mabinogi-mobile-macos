@@ -176,7 +176,7 @@ struct GameExitProcesses {
 
     func requestQuit(_ identity: WatchedProcess, force: Bool) {
         guard permitsCleanup(), snapshot()?.soleIdleLauncher == identity,
-              let application = launcherApplication(pid: identity.pid), isCurrent(identity) else { return }
+              let application = launcherApplication(identity), isCurrent(identity) else { return }
         // Target only this Launch Services application, including when the process ignores a normal quit request.
         if force { _ = application.forceTerminate() } else { _ = application.terminate() }
     }
@@ -188,7 +188,7 @@ struct GameExitProcesses {
     }
 
     func requestLegacyQuit(_ identity: WatchedProcess) -> Bool {
-        guard legacyLauncher() == identity, let application = launcherApplication(pid: identity.pid),
+        guard legacyLauncher() == identity, let application = launcherApplication(identity),
               isCurrent(identity) else { return false }
         return application.terminate()
     }
@@ -263,7 +263,7 @@ struct GameExitProcesses {
                     return nil
                 }
                 guard Self.isWithin(workingDirectory, bottleDirectory),
-                      !requireLauncherApplication || launcherApplication(pid: pid) != nil else { continue }
+                      !requireLauncherApplication || launcherApplication(identity) != nil else { continue }
                 found.insert(identity)
             }
         }
@@ -298,10 +298,16 @@ struct GameExitProcesses {
         return canonical(URL(fileURLWithPath: String(cString: path), isDirectory: true))
     }
 
-    private func launcherApplication(pid: pid_t) -> NSRunningApplication? {
-        guard let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated,
-              application.activationPolicy == .regular,
+    private func launcherApplication(_ identity: WatchedProcess) -> NSRunningApplication? {
+        guard let application = NSRunningApplication(processIdentifier: identity.pid), !application.isTerminated,
               application.executableURL?.lastPathComponent.lowercased() == bottle.executable.lastPathComponent.lowercased() else { return nil }
+        if application.activationPolicy == .regular { return application }
+        // The Dock accessory is still the main play client. A Chromium helper
+        // has the same executable name, but a different invocation.
+        guard application.activationPolicy == .accessory, withArguments(of: identity, { bytes in
+            WineProcessArguments(bytes)?.matches([bottle.windowsClient] + Launcher.flags +
+                ["--nxl=" + Launcher.gameURL, bottle.windowsFrontEnd, ""])
+        }) == true else { return nil }
         return application
     }
 

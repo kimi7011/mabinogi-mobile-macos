@@ -40,9 +40,10 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Werror -static -s -mwindows -municode \
     "$project_dir/input/game-focus.c" -o "$app/Contents/Resources/MabinogiFocus.exe"
 bash "$project_dir/media/build.sh"
 bash "$project_dir/input/zhuyin/build.sh"
+cp "$project_dir/Support/ime/winemac.so" "$app/Contents/Resources/WineDock.so"
 cp "$project_dir/Support/ime/imm32.dll" "$app/Contents/Resources/WineIME.dll"
 cp "$project_dir/Support/ime/SHA256SUMS" "$app/Contents/Resources/WineIME-SHA256.txt"
-cp "$project_dir/input/zhuyin/"{wine-11-ime,crossover-26.3-ime}.patch "$app/Contents/Resources/"
+cp "$project_dir/input/zhuyin/"{wine-11-ime,crossover-26.3-ime,crossover-26.3-dock}.patch "$app/Contents/Resources/"
 cp "$project_dir/Support/media/"{mfplat-native.dll,mfreadwrite-native.dll,Wine-LGPL.txt,SharedTextures-MIT.txt} \
     "$app/Contents/Resources/"
 cp "$project_dir/network-settings.sh" "$app/Contents/Resources/network-settings.sh"

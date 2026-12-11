@@ -4,7 +4,7 @@ import Foundation
 func testZhuyinRuntime() {
     let fm = FileManager.default
     let payload = Bundle.main.url(forResource: "WineIME", withExtension: "dll")!
-    precondition((try? AppRelease.sha256(of: payload)) == ZhuyinRuntime.patchedHash)
+    precondition((try? AppRelease.sha256(of: payload)) == ZhuyinRuntime.Module.input.patchedHash)
     let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let root = temp.appendingPathComponent("CrossOver.app/Contents/SharedSupport/CrossOver")
     let wine = root.appendingPathComponent("bin/wine")
@@ -37,17 +37,33 @@ func testZhuyinRuntime() {
         try version(ZhuyinRuntime.build)
         let install = ZhuyinRuntime.installation(for: wine, in: cache)!
         precondition(!install.ready())
-        _ = try ZhuyinRuntime.prepare(install, payload: payload)
+        _ = try ZhuyinRuntime.prepare(install)
         let cached = install.target.appendingPathComponent(relative)
         let inode = try fm.attributesOfItem(atPath: cached.path)[.systemFileNumber] as! NSNumber
-        _ = try ZhuyinRuntime.prepare(install, payload: payload)
+        _ = try ZhuyinRuntime.prepare(install)
         let next = try fm.attributesOfItem(atPath: cached.path)[.systemFileNumber] as! NSNumber
         precondition(install.ready() && inode == next)
         let damaged = Data("damaged".utf8)
         try damaged.write(to: cached)
         precondition(!install.ready())
-        _ = try ZhuyinRuntime.prepare(install, payload: payload)
+        _ = try ZhuyinRuntime.prepare(install)
         precondition(install.ready() && fm.contentsEqual(atPath: original.path, andPath: root.appendingPathComponent(relative).path))
+        let driver = ZhuyinRuntime.Module.dock
+        let stockDriver = installed.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(driver.path)
+        guard (try? AppRelease.sha256(of: stockDriver)) == driver.originalHash else { return }
+        try fm.copyItem(at: stockDriver, to: root.appendingPathComponent(driver.path))
+        let both = ZhuyinRuntime.installation(for: wine, in: cache)!
+        let dockOnly = ZhuyinRuntime.installation(for: wine, useInput: false, in: cache)!
+        precondition(both.modules == [.input, .dock] && dockOnly.modules == [.dock] && both.target != dockOnly.target)
+        for item in [both, dockOnly] {
+            _ = try ZhuyinRuntime.prepare(item)
+            let cachedDriver = item.target.appendingPathComponent(driver.path)
+            try damaged.write(to: cachedDriver)
+            precondition(!item.ready())
+            _ = try ZhuyinRuntime.prepare(item)
+            precondition(item.ready())
+        }
+        precondition(fm.contentsEqual(atPath: dockOnly.target.appendingPathComponent(relative).path, andPath: original.path))
     } catch { preconditionFailure("Wine IME fixture: \(error)") }
 }
 
