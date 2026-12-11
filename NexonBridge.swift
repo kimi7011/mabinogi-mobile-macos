@@ -1629,7 +1629,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         }
         handledLaunch = true
         if playingTaiwan {
-            // A new play request takes precedence over closing a previous launcher window.
+            // Follow the newly requested game with a fresh monitor.
             gameExitMonitor?.stop()
             gameExitMonitor = nil
             activeGameWine = nil
@@ -1772,11 +1772,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         }
         let playing = Launcher.isTaiwanGameURL(url)
         var launchWine = wine
-        var dockSession: String?
         if playing, let runtime = ZhuyinRuntime.installation(for: wine, useInput: !CommandLine.arguments.contains("--no-zhuyin")) {
             do {
                 launchWine = try ZhuyinRuntime.prepare(runtime)
-                if runtime.modules.contains(.dock) { dockSession = bottle.directory.resolvingSymlinksInPath().path }
             } catch {
                 let alert = NSAlert()
                 alert.messageText = "無法準備台服相容元件"
@@ -1798,7 +1796,8 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             bottle: bottle,
             inherited: ProcessInfo.processInfo.environment,
             taiwanVideoFix: Launcher.isTaiwanGameURL(url))
-        task.environment?["MABINOGI_DOCK_SESSION"] = dockSession
+        // The same private driver also handles a browser login callback for this bottle.
+        task.environment?["MABINOGI_NEXON_MINIWINDOW"] = launchWine == wine ? nil : "1"
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         task.terminationHandler = { [weak self] finishedTask in
@@ -1820,7 +1819,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             try task.run()
             if playing {
                 activeGameWine = (bottle.directory, launchWine)
-                let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine, dockSession: dockSession)
+                let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine)
                 gameExitMonitor = monitor
                 if url == Launcher.gameURL {
                     let recovery = NexonStartupRecovery(bottle: bottle, wine: launchWine,
@@ -1842,7 +1841,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                 }
                 monitor.start(onGame: { [weak self] in
                     self?.cancelStartupRecovery()
-                    Launcher.startFocusRecovery(wine: launchWine, bottle: bottle)
+                    if ZhuyinRuntime.supportedSource(for: wine) != nil {
+                        Launcher.startFocusRecovery(wine: launchWine, bottle: bottle)
+                    }
                 }) { [weak self] in
                     self?.gameExitMonitor = nil
                     self?.activeGameWine = nil

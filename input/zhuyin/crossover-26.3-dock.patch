@@ -1,11 +1,10 @@
 --- a/dlls/winemac.drv/cocoa_app.h
 +++ b/dlls/winemac.drv/cocoa_app.h
-@@ -94,6 +94,8 @@
+@@ -94,6 +94,7 @@
      NSString *explicitAppUserModelID;
      BOOL terminatingDueToExternalRequest;
  
-+    NSRunningApplication *mabinogiDockGame;
-+    BOOL mabinogiNexonWasHidden;
++    NSWindow *mabinogiMiniwindow;
      BOOL beenActive;
  
      NSMutableSet* windowsBeingDragged;
@@ -15,7 +14,7 @@
  
      - (void) dealloc
      {
-+        [mabinogiDockGame release];
++        [mabinogiMiniwindow release];
          [windowsBeingDragged release];
          [cursor release];
          [screenFrameCGRects release];
@@ -23,47 +22,40 @@
  
      - (void) transformProcessToForeground:(BOOL)activateIfTransformed
      {
-+        if (mabinogiDockGame && !mabinogiDockGame.terminated) return;
++        if (mabinogiMiniwindow) return;
          if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
          {
              NSMenu* mainMenu;
-@@ -1964,11 +1966,56 @@
+@@ -1964,11 +1966,51 @@
          }
      }
  
-+    /* The Taiwan launcher has identified a visible game in this session.
-+     * Change only our own AppKit presentation; keep Nexon and its services alive. */
-+    - (void) hideNexonDock:(NSNotification *)note
++    - (void) mabinogiWillMiniaturize:(NSNotification *)note
 +    {
-+        NSNumber *pid = note.userInfo[@"game"];
-+        if (![pid isKindOfClass:[NSNumber class]] ||
-+            ![note.userInfo[@"client"] isEqual:@([NSProcessInfo processInfo].processIdentifier)]) return;
-+        NSRunningApplication *game = [NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue];
-+        if (!game || game.terminated ||
-+            ![game.executableURL.lastPathComponent.lowercaseString isEqualToString:@"mabinogimobile.exe"]) return;
-+        if ([mabinogiDockGame isEqual:game]) return;
-+        BOOL wasHidden = NSApp.hidden;
-+        if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]) return;
-+        mabinogiNexonWasHidden = wasHidden;
-+        [mabinogiDockGame release];
-+        mabinogiDockGame = [game retain];
-+        [NSApp hide:nil];
-+        for (NSWindow *window in NSApp.windows)
-+            if (window.miniaturized) [window orderOut:nil];
++        NSWindow *window = note.object;
++        if (mabinogiMiniwindow || ![window isKindOfClass:[WineWindow class]] || window.parentWindow ||
++            ![window.title isEqualToString:@"Nexon Global Launcher"] ||
++            NSApp.activationPolicy != NSApplicationActivationPolicyRegular) return;
++        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
++        if ([[defaults persistentDomainForName:@"com.apple.dock"][@"minimize-to-application"] boolValue] ||
++            [[defaults persistentDomainForName:@"com.apple.WindowManager"][@"GloballyEnabled"] boolValue]) return;
++
++        /* Change policy before AppKit creates the real minimized-window tile.
++         * Changing it afterwards also removes that tile from the Dock. */
++        mabinogiMiniwindow = [window retain];
++        if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory])
++        {
++            [mabinogiMiniwindow release];
++            mabinogiMiniwindow = nil;
++        }
 +    }
 +
-+    - (void) mabinogiGameExited:(NSNotification *)note
++    - (void) mabinogiRestoreApplicationTile:(NSNotification *)note
 +    {
-+        if (!mabinogiDockGame || ![mabinogiDockGame isEqual:note.userInfo[NSWorkspaceApplicationKey]]) return;
-+        [mabinogiDockGame release];
-+        mabinogiDockGame = nil;
++        if (note.object != mabinogiMiniwindow) return;
++        [mabinogiMiniwindow release];
++        mabinogiMiniwindow = nil;
 +        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-+        if (!mabinogiNexonWasHidden) [NSApp unhideWithoutActivation];
-+    }
-+
-+    - (void) nexonWindowMiniaturized:(NSNotification *)note
-+    {
-+        if (mabinogiDockGame && !mabinogiDockGame.terminated) [(NSWindow *)note.object orderOut:nil];
 +    }
 +
      - (void) setupObservations
@@ -72,14 +64,16 @@
          NSNotificationCenter* wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
          NSDistributedNotificationCenter* dnc = [NSDistributedNotificationCenter defaultCenter];
 +
-+        NSString *session = [NSProcessInfo processInfo].environment[@"MABINOGI_DOCK_SESSION"];
-+        if (session.length && [[NSRunningApplication currentApplication].executableURL.lastPathComponent.lowercaseString
-+                                isEqualToString:@"nexon_client.exe"])
++        if ([[NSProcessInfo processInfo].environment[@"MABINOGI_NEXON_MINIWINDOW"] isEqualToString:@"1"] &&
++            [[[NSRunningApplication currentApplication].executableURL.lastPathComponent lowercaseString]
++                isEqualToString:@"nexon_client.exe"])
 +        {
-+            [dnc addObserver:self selector:@selector(hideNexonDock:) name:@"io.github.kimi7011.mabinogi.game-window"
-+                      object:session suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
-+            [wsnc addObserver:self selector:@selector(mabinogiGameExited:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
-+            [nc addObserver:self selector:@selector(nexonWindowMiniaturized:) name:NSWindowDidMiniaturizeNotification object:nil];
++            [nc addObserver:self selector:@selector(mabinogiWillMiniaturize:)
++                       name:NSWindowWillMiniaturizeNotification object:nil];
++            [nc addObserver:self selector:@selector(mabinogiRestoreApplicationTile:)
++                       name:NSWindowDidDeminiaturizeNotification object:nil];
++            [nc addObserver:self selector:@selector(mabinogiRestoreApplicationTile:)
++                       name:NSWindowWillCloseNotification object:nil];
 +        }
  
          [nc addObserverForName:NSWindowDidBecomeKeyNotification

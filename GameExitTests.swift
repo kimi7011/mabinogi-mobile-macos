@@ -33,8 +33,10 @@ func testZhuyinRuntime() {
         let original = installed.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(relative)
         try Data(contentsOf: original).write(to: root.appendingPathComponent(relative))
         try version("other")
+        precondition(ZhuyinRuntime.supportedSource(for: wine) == nil)
         precondition(ZhuyinRuntime.installation(for: wine, in: cache) == nil)
         try version(ZhuyinRuntime.build)
+        precondition(ZhuyinRuntime.supportedSource(for: wine)?.path == root.resolvingSymlinksInPath().path)
         let install = ZhuyinRuntime.installation(for: wine, in: cache)!
         precondition(!install.ready())
         _ = try ZhuyinRuntime.prepare(install)
@@ -118,7 +120,6 @@ func testGameExitTracker() {
     let game = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 1)
     let replacement = WatchedProcess(pid: 102, startSeconds: 110, startMicroseconds: 1)
     let launcher = WatchedProcess(pid: 201, startSeconds: 90, startMicroseconds: 1)
-    let reusedLauncherPID = WatchedProcess(pid: 201, startSeconds: 90, startMicroseconds: 2)
     let otherLauncher = WatchedProcess(pid: 202, startSeconds: 90, startMicroseconds: 1)
     let empty = GameExitSnapshot(games: [], launchers: [])
     let launcherOnly = GameExitSnapshot(games: [], launchers: [launcher])
@@ -139,107 +140,46 @@ func testGameExitTracker() {
     precondition(focus.shouldStart(for: GameExitSnapshot(games: [reused], launchers: [])))
 
     func expect(_ tracker: inout GameExitTracker, _ snapshot: GameExitSnapshot?, at time: TimeInterval,
-                _ expected: GameExitTracker.Action, stillRunning: Set<WatchedProcess> = [],
-                cleanupAllowed: Bool = true, file: StaticString = #fileID, line: UInt = #line) {
-        let action = tracker.advance(snapshot, now: time, hasExited: { !stillRunning.contains($0) },
-                                     permitsCleanup: { cleanupAllowed })
-        precondition(action == expected, "At time \(time), expected \(expected), got \(action)", file: file, line: line)
+                finished: Bool, stillRunning: Set<WatchedProcess> = [], file: StaticString = #fileID, line: UInt = #line) {
+        let result = tracker.finished(snapshot, now: time, hasExited: { !stillRunning.contains($0) })
+        precondition(result == finished, "Unexpected monitor state at time \(time)", file: file, line: line)
     }
 
-    // An idle request expires. An open launcher may be waiting for sign-in or a download.
     var idle = GameExitTracker(now: 0)
-    expect(&idle, empty, at: 44, .wait)
-    expect(&idle, empty, at: 45, .finish)
+    expect(&idle, empty, at: 44, finished: false)
+    expect(&idle, empty, at: 45, finished: true)
     var signIn = GameExitTracker(now: 0)
-    expect(&signIn, launcherOnly, at: 10, .wait)
-    expect(&signIn, launcherOnly, at: 54, .wait)
-    expect(&signIn, launcherOnly, at: 98, .wait)
-    expect(&signIn, empty, at: 142, .wait)
-    expect(&signIn, empty, at: 143, .finish)
+    expect(&signIn, launcherOnly, at: 10, finished: false)
+    expect(&signIn, launcherOnly, at: 54, finished: false)
+    expect(&signIn, empty, at: 98, finished: false)
+    expect(&signIn, empty, at: 99, finished: true)
 
-    // Observe a game before arming cleanup. Escalate only after both grace periods.
+    // Only the monitor finishes. Nexon can remain open in the Dock after the game exits.
     var closing = GameExitTracker(now: 0)
-    expect(&closing, playing, at: 1, .wait)
-    expect(&closing, launcherOnly, at: 2, .wait)
-    expect(&closing, launcherOnly, at: 7.9, .wait)
-    expect(&closing, launcherOnly, at: 8, .quit(launcher))
-    expect(&closing, launcherOnly, at: 12.9, .wait)
-    expect(&closing, launcherOnly, at: 13, .forceQuit(launcher))
-    expect(&closing, launcherOnly, at: 16.9, .wait)
-    expect(&closing, launcherOnly, at: 17, .finish)
+    expect(&closing, playing, at: 1, finished: false)
+    expect(&closing, launcherOnly, at: 2, finished: false)
+    expect(&closing, launcherOnly, at: 7.9, finished: false)
+    expect(&closing, launcherOnly, at: 8, finished: true)
 
-    var graceful = GameExitTracker(now: 0)
-    expect(&graceful, playing, at: 1, .wait)
-    expect(&graceful, launcherOnly, at: 2, .wait)
-    expect(&graceful, launcherOnly, at: 8, .quit(launcher))
-    expect(&graceful, empty, at: 9, .finish)
+    var relaunch = GameExitTracker(now: 0)
+    expect(&relaunch, playing, at: 1, finished: false)
+    expect(&relaunch, launcherOnly, at: 2, finished: false)
+    expect(&relaunch, playingAgain, at: 7, finished: false)
+    expect(&relaunch, launcherOnly, at: 8, finished: false, stillRunning: [replacement])
+    expect(&relaunch, launcherOnly, at: 13, finished: false)
+    expect(&relaunch, launcherOnly, at: 19, finished: true)
 
-    // A replacement game seen before or after a quit cancels the previous exit timers.
-    var beforeQuit = GameExitTracker(now: 0)
-    expect(&beforeQuit, playing, at: 1, .wait)
-    expect(&beforeQuit, launcherOnly, at: 2, .wait)
-    expect(&beforeQuit, playingAgain, at: 7, .wait)
-    expect(&beforeQuit, launcherOnly, at: 8, .wait)
-    expect(&beforeQuit, launcherOnly, at: 13.9, .wait)
-    expect(&beforeQuit, launcherOnly, at: 14, .quit(launcher))
+    var missing = GameExitTracker(now: 0)
+    expect(&missing, playing, at: 1, finished: false)
+    expect(&missing, launcherOnly, at: 2, finished: false)
+    expect(&missing, nil, at: 8, finished: false)
+    expect(&missing, launcherOnly, at: 9, finished: false)
+    expect(&missing, launcherOnly, at: 15, finished: true)
 
-    var afterQuit = GameExitTracker(now: 0)
-    expect(&afterQuit, playing, at: 1, .wait)
-    expect(&afterQuit, launcherOnly, at: 2, .wait)
-    expect(&afterQuit, launcherOnly, at: 8, .quit(launcher))
-    expect(&afterQuit, playingAgain, at: 9, .wait)
-    expect(&afterQuit, launcherOnly, at: 13, .wait, stillRunning: [replacement])
-    expect(&afterQuit, launcherOnly, at: 14, .wait)
-    expect(&afterQuit, launcherOnly, at: 20, .quit(launcher))
-
-    // Cleanup requires one launcher seen with the game, and an unshared, verified scope.
-    var unknownLauncher = GameExitTracker(now: 0)
-    expect(&unknownLauncher, GameExitSnapshot(games: [game], launchers: []), at: 1, .wait)
-    expect(&unknownLauncher, launcherOnly, at: 2, .wait)
-    expect(&unknownLauncher, launcherOnly, at: 8, .finish)
-
-    var ambiguous = GameExitTracker(now: 0)
-    expect(&ambiguous, playing, at: 1, .wait)
-    expect(&ambiguous, launcherOnly, at: 2, .wait)
-    expect(&ambiguous, GameExitSnapshot(games: [], launchers: [launcher, otherLauncher]), at: 8, .finish)
-
-    var sharedScope = GameExitTracker(now: 0)
-    expect(&sharedScope, playing, at: 1, .wait, cleanupAllowed: false)
-    expect(&sharedScope, launcherOnly, at: 2, .wait, cleanupAllowed: false)
-    expect(&sharedScope, launcherOnly, at: 8, .finish, cleanupAllowed: false)
-
-    var reusedPID = GameExitTracker(now: 0)
-    expect(&reusedPID, playing, at: 1, .wait)
-    expect(&reusedPID, launcherOnly, at: 2, .wait)
-    expect(&reusedPID, launcherOnly, at: 8, .quit(launcher))
-    expect(&reusedPID, GameExitSnapshot(games: [], launchers: [reusedLauncherPID]), at: 13, .finish)
-
-    // Unknown snapshots break the evidence chain and cannot cause a force-quit.
-    var unavailable = GameExitTracker(now: 0)
-    expect(&unavailable, playing, at: 1, .wait)
-    expect(&unavailable, launcherOnly, at: 2, .wait)
-    expect(&unavailable, nil, at: 8, .wait)
-    expect(&unavailable, launcherOnly, at: 9, .wait)
-    expect(&unavailable, launcherOnly, at: 15, .quit(launcher))
-    expect(&unavailable, nil, at: 20, .wait)
-    expect(&unavailable, launcherOnly, at: 21, .wait)
-    expect(&unavailable, launcherOnly, at: 26.9, .wait)
-    expect(&unavailable, launcherOnly, at: 27, .forceQuit(launcher))
-
-    var unavailableTooLong = GameExitTracker(now: 0)
-    expect(&unavailableTooLong, playing, at: 1, .wait)
-    expect(&unavailableTooLong, launcherOnly, at: 2, .wait)
-    expect(&unavailableTooLong, launcherOnly, at: 8, .quit(launcher))
-    expect(&unavailableTooLong, nil, at: 52.9, .wait)
-    expect(&unavailableTooLong, nil, at: 53, .finish)
-
-    var missingMapping = GameExitTracker(now: 0)
-    expect(&missingMapping, playing, at: 1, .wait)
-    expect(&missingMapping, launcherOnly, at: 2, .wait, stillRunning: [game])
-    expect(&missingMapping, launcherOnly, at: 60, .wait, stillRunning: [game])
-    expect(&missingMapping, launcherOnly, at: 61, .wait)
-    expect(&missingMapping, launcherOnly, at: 66.9, .wait)
-    expect(&missingMapping, launcherOnly, at: 67, .quit(launcher))
+    var timeout = GameExitTracker(now: 0)
+    expect(&timeout, playing, at: 1, finished: false)
+    expect(&timeout, nil, at: 45.9, finished: false)
+    expect(&timeout, nil, at: 46, finished: true)
 }
 
 private func testLegacyNexonInvocation() {
@@ -265,10 +205,10 @@ private func testLegacyNexonInvocation() {
     precondition(matches(buffer(for: legacy, environment: Launcher.flags)))
     precondition(!matches(buffer(for: compatible)))
     let play = [bottle.windowsClient] + Launcher.flags + ["--nxl=" + Launcher.gameURL, bottle.windowsFrontEnd, ""]
-    func startup(_ argv: [String], shutdown: Bool = false) -> NexonStartupMember? {
+    func startup(_ argv: [String]) -> NexonStartupMember? {
         buffer(for: argv, environment: ["WINEPREFIX=/fixture/Bottle", "--nxl=" + Launcher.gameURL]).withUnsafeBytes {
             guard let args = WineProcessArguments($0), args.winePrefix == "/fixture/Bottle" else { return nil }
-            return NexonStartupMember.classify(args, bottle: bottle, allowShutdown: shutdown)
+            return NexonStartupMember.classify(args, bottle: bottle)
         }
     }
     precondition(startup(play) == .play && startup(legacy) == .busy)
@@ -282,15 +222,11 @@ private func testLegacyNexonInvocation() {
     let explorer = #"C:\windows\system32\explorer.exe"#
     precondition(startup([explorer, "/desktop", ""]) == .service && startup([explorer, "C:\\", ""]) == .busy)
     let shutdown = ["wineboot.exe", "--end-session", "--shutdown", ""]
-    precondition(startup(shutdown) == .busy && startup(shutdown, shutdown: true) == .service)
+    precondition(startup(shutdown) == .busy)
     let server = WatchedProcess(pid: 10, startSeconds: 1, startMicroseconds: 0)
     let client = WatchedProcess(pid: 11, startSeconds: 2, startMicroseconds: 0)
-    let reused = WatchedProcess(pid: 11, startSeconds: 3, startMicroseconds: 0)
     let idle = NexonStartupSnapshot(server: server, clients: [client: 3])
     precondition(idle != NexonStartupSnapshot(server: server, clients: [client: 4]))
-    precondition(NexonStartupSnapshot(server: server).canFinishShutdown(of: idle))
-    precondition(!NexonStartupSnapshot(server: server, clients: [reused: 3]).canFinishShutdown(of: idle))
-    precondition(!NexonStartupSnapshot(server: reused).canFinishShutdown(of: idle))
     precondition(!matches(buffer(for: [bottle.windowsClient, bottle.windowsFrontEnd, Launcher.flags[0]])))
     precondition(!matches(buffer(for: [bottle.windowsClient, "--type=renderer", ""])))
     precondition(!matches(buffer(for: ["nexon_client.exe", bottle.windowsFrontEnd, ""])))
@@ -312,7 +248,7 @@ private func testLegacyNexonInvocation() {
         try Data([0x4D, 0x5A]).write(to: aliasedBottle.executable)
         let processes = GameExitProcesses(bottle: aliasedBottle, wine: URL(fileURLWithPath: "/fixture/bin/wine"))
         let expired = WatchedProcess(pid: getpid(), startSeconds: 0, startMicroseconds: 0)
-        precondition(!processes.permitsCleanup())
+        precondition(!processes.isDedicatedGameBottle())
         precondition(processes.canRelaunchAfterLegacyQuit(expired))
         let library = alias.appendingPathComponent("drive_c/Nexon/Library", isDirectory: true)
         try files.createDirectory(at: library.appendingPathComponent("Another game"), withIntermediateDirectories: true)

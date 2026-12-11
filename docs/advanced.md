@@ -14,7 +14,7 @@
 
 ## 按了啟動後沒有視窗
 
-如果按了啟動，遊戲和 Nexon 視窗都沒出現，先等約一分鐘。啟動器會檢查瑪奇專用容器裡是否只剩卡住的啟動程序，確認後會結束該容器，再自動開啟遊戲一次。若遊戲、登入視窗、更新程式或其他 Windows 應用程式正在執行，會讓它們繼續。
+如果按了啟動，遊戲和 Nexon 視窗都沒出現，先等約一分鐘。啟動器會檢查瑪奇專用容器裡是否只剩卡住的啟動程序，確認後會請該容器正常結束，等程序退出再自動開啟遊戲一次。若容器沒有回應，啟動器會提示你檢查。已縮小到 Dock 的 Nexon 視窗、正在進行的登入與更新都會保留。
 
 ## Nexon Launcher 開啟後是透明視窗
 
@@ -29,8 +29,7 @@
 - **第一次進遊戲載入很久或閃退**。第一次建置繪圖引擎會花比較長的時間。若遊戲閃退，請依[第一次進入遊戲](../README.md#第一次進入遊戲)的步驟處理。
 - 首次開啟可能會詢問是否由此 App 處理 Nexon 登入連結。若 Nexon 或 Facebook 要求額外驗證，切回原本的 Nexon 視窗完成。
 - 遊戲更新卡住時，在原容器中完全關閉遊戲與 Nexon Launcher，再從官方 Nexon Launcher 完成更新。
-- 使用 CrossOver 26.3.0.39832 時，登入或更新期間仍會看到 Nexon Launcher。遊戲視窗出現後，Dock 會收起 Nexon 的圖示與最小化縮圖，點瑪奇圖示就能回到遊戲。
-- 從「瑪奇 Mobile 啟動」進入台服後，遊戲結束時會自動關閉已辨識的 Nexon Launcher。這項清理適用於瑪奇專用容器，會先正常要求退出，再處理仍卡住的視窗。
+- 在 CrossOver 26.3.0.39832，Nexon Launcher 縮小時，Dock 左側的 Nexon 程式圖示會收起，右側保留原本的視窗縮圖。點縮圖就能還原 Nexon 視窗。退出遊戲後會保留 Nexon，下次可以沿用登入狀態。若 Mac 已設定把視窗縮小到應用程式圖示，或正在使用幕前調度，則沿用系統設定。換上新版後若還看到兩個圖示，先退出遊戲，在 Dock 對 Nexon 按右鍵選「結束」，再從「瑪奇 Mobile 啟動」重開一次。
 - 此工具會在相容的 Apple 晶片 Mac 和 CrossOver 上，為選定的瑪奇容器套用 DXMT。請使用專用容器，因為容器內其他 Windows 程式也會使用該圖形設定。[CodeWeavers 圖形設定](https://support.codeweavers.com/miscellanous/advanced-settings-in-crossover-mac-26)
 - 要重新選擇容器，先關閉遊戲與 Nexon，再執行 `open -n "/Applications/瑪奇 Mobile 啟動.app" --args --choose-bottle`。
 - **其他玩家很久才出現**。先確認網路相容設定已升級到同時調大 TCP 接收緩衝區：`sysctl -n net.inet.tcp.recvspace` 應顯示 `1300000`。若仍是 `131072`，重新開啟「瑪奇 Mobile 啟動」並完成管理員驗證。Wi‑Fi 可暫時關閉 AirDrop／Handoff／AirPlay 接收器，或改用有線網路再比較。
@@ -42,17 +41,19 @@
 
 ### 繁體注音選字後，聊天欄重複出現同一段文字
 
-用 macOS 內建「注音」打好「你好」，選字後切到桌面再回遊戲，有時會變成「你好你好你好」。v0.1.34 已修正這個問題。先關閉遊戲與 Nexon Launcher，更新後從「瑪奇 Mobile 啟動」開啟原本的容器即可。
+有玩家回報，更新 CrossOver 後，聊天欄選字重複和 Enter 沒反應就一起恢復正常。請先關閉遊戲與 Nexon Launcher，在「CrossOver → 檢查更新（Check for Updates）」完成更新，再從「瑪奇 Mobile 啟動」開啟原本的容器。[CrossOver 更新說明](https://support.codeweavers.com/user-guides/crossover-mac-user-guide)
+
+如果仍使用 CrossOver 26.3.0.39832，macOS 內建「注音」選好「你好」後切到桌面再回遊戲，有時會變成「你好你好你好」。啟動器從 v0.1.34 起針對這個版本修正了重複組字。
 
 候選字視窗還開著時，按 Enter 會先選字。字下方還有底線時，再按一次確認組字。等底線消失後按 Enter，才會送出聊天訊息。
 
 這項修正適用於 **CrossOver 26.3.0.39832**。第一次開啟時，啟動器會在使用者的快取裡準備台服使用的 Wine 副本，之後會沿用。其他 CrossOver 版本會使用原本的輸入元件。如需比較更新前後的情況，關閉遊戲與 Nexon 後執行 `open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-zhuyin`，即可在這次啟動使用原本的元件。
 
-若仍會重複，請附上 macOS 版本、Mac 型號與晶片、CrossOver 和啟動器版本、輸入法全名，以及從打字到發生重複的按鍵順序。例如打了哪個詞、用數字鍵或 Enter 選字、有沒有切到其他視窗，以及最後聊天欄出現幾份。截圖請遮蔽角色與帳號資訊。
+若更新後仍會重複，請附上 macOS 版本、Mac 型號與晶片、更新前後的 CrossOver 完整版本號、啟動器版本、輸入法全名，以及從打字到發生重複的按鍵順序。例如打了哪個詞、用數字鍵或 Enter 選字、有沒有切到其他視窗，以及最後聊天欄出現幾份。截圖請遮蔽角色與帳號資訊。
 
 ### 打字後按 Enter 沒反應，切到桌面再回來才正常
 
-請完全關閉遊戲與 Nexon Launcher，再從「瑪奇 Mobile 啟動」開啟。當台服遊戲主視窗仍在前景，卻持續失去 Windows 鍵盤焦點時，啟動器附帶的 `MabinogiFocus.exe` 會在原容器內嘗試恢復焦點。已經被忽略的按鍵不會重送，請稍等約一秒再按 Enter。使用中文輸入法時，先確認選字已完成。
+先依上方步驟更新 CrossOver，並確認選字和組字都已完成。如果在 **CrossOver 26.3.0.39832** 還需要切到桌面才能送出，請從「瑪奇 Mobile 啟動」重開原容器。這個版本的台服遊戲主視窗仍在前景、卻持續失去 Windows 鍵盤焦點時，啟動器附帶的 `MabinogiFocus.exe` 會在原容器內嘗試恢復焦點。已經被忽略的按鍵不會重送，請稍等約一秒再按 Enter。其他 CrossOver 版本會使用自己的鍵盤焦點處理。
 
 修復程式只處理遊戲主視窗沒有焦點的情況，不會切換輸入法、讀取打字內容或模擬按鍵。它會隨遊戲結束。如果仍能打字、只有 Enter 沒反應，請回報使用的輸入法、切到 ABC 後是否仍會發生，以及是無法確認選字還是無法送出訊息。如需暫停修復以便比對，完全退出後執行 `open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-focus-recovery`，只影響這次啟動。
 

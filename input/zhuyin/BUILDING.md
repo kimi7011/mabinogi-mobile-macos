@@ -1,6 +1,6 @@
 # 繁體注音與 Dock 相容元件
 
-正式版使用 CodeWeavers 公開的 CrossOver 26.3.0 Wine 原始碼。注音修正處理輸入焦點、組字完成、取消與 Enter 按鍵。Dock 修正讓 Nexon 在遊戲視窗開啟後收起自己的圖示和縮圖。Wine 依 LGPL 2.1 或更新版本提供，完整授權見 `wine/COPYING.LIB`。[CrossOver 原始碼](https://www.codeweavers.com/crossover/source)
+正式版使用 CodeWeavers 公開的 CrossOver 26.3.0 Wine 原始碼。注音修正處理輸入焦點、組字完成、取消與 Enter 按鍵。Dock 修正在 Nexon 主視窗縮小前收起程式圖示，由 macOS 保留可還原的視窗縮圖。Wine 依 LGPL 2.1 或更新版本提供，完整授權見 `wine/COPYING.LIB`。[CrossOver 原始碼](https://www.codeweavers.com/crossover/source)
 
 從專案根目錄執行 `bash input/zhuyin/build.sh` 會下載並核對原始碼、套用修正，然後將 `imm32.dll` 和 `winemac.so` 放在 `Support/ime`。若已下載官方壓縮檔，可將 `CROSSOVER_SOURCE_ARCHIVE` 設成其完整路徑。
 

@@ -65,11 +65,16 @@ enum ZhuyinRuntime {
         }
     }
 
-    static func installation(for wine: URL, useInput: Bool = true, in cache: URL = cache) -> Installation? {
+    static func supportedSource(for wine: URL) -> URL? {
         let root = wine.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath()
         let info = root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
         guard let plist = NSDictionary(contentsOf: info), plist["CFBundleIdentifier"] as? String == Launcher.crossOverID,
               plist["CFBundleVersion"] as? String == build else { return nil }
+        return root
+    }
+
+    static func installation(for wine: URL, useInput: Bool = true, in cache: URL = cache) -> Installation? {
+        guard let root = supportedSource(for: wine) else { return nil }
         let modules = Module.allCases.filter { module in
             (module != .input || useInput) &&
                 (try? AppRelease.sha256(of: root.appendingPathComponent(module.path))) == module.originalHash
