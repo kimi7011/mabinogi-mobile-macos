@@ -91,4 +91,7 @@ python3 test.py 'dist/瑪奇 Mobile 啟動.app'
    ```
 
 3. 在 GitHub 建立 Release，標籤必須是 `v` 加上同一個版本號（例如 `v0.1.34`），不要勾選 pre-release。上傳安裝用的 `MabinogiMobileMac.dmg` 與 `SHA256SUMS.txt`，檔名不可更改。另附本版輸入元件的 `Mabinogi-Wine-IME-source.tar.gz`。Release 說明會顯示在使用者的更新視窗。
+
+   說明先寫這一版改了什麼，再依新到舊列出前兩個正式版各自的變更，每段標上版本號。最後另起一行貼上完整網址 `https://github.com/kimi7011/mabinogi-mobile-macos/releases`，舊版啟動器也能顯示，方便使用者查更早的版本。
+
 4. 發布後，已安裝的使用者下次開啟 App（最多每小時檢查一次）就會看到更新提示。
