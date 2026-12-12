@@ -26,7 +26,17 @@
          if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
          {
              NSMenu* mainMenu;
-@@ -1964,11 +1966,51 @@
+@@ -317,5 +319,9 @@
+                 exeName = [NSRunningApplication currentApplication].executableURL.lastPathComponent;
++                /* The Wine RPC service must never acquire its own application tile. */
++                if ([[exeName lowercaseString] isEqualToString:@"rpcss.exe"] &&
++                    [[NSProcessInfo processInfo].environment[@"MABINOGI_NEXON_MINIWINDOW"] isEqualToString:@"1"])
++                    return;
+                 if ([blacklistedProcesses containsObject:exeName])
+                 {
+                     /* Try to honor the activation request regardless. */
+                     if (activateIfTransformed)
+@@ -1964,11 +1970,51 @@
          }
      }
  

@@ -6,6 +6,8 @@ struct GameExitTracker {
     private var lastSnapshotAt: TimeInterval
     private var gameMissingSince: TimeInterval?
 
+    var awaitingFirstGame: Bool { games.isEmpty }
+
     init(now: TimeInterval) {
         waitForLaunchUntil = now + 45
         lastSnapshotAt = now
@@ -55,23 +57,28 @@ struct GameFocusRecovery {
 }
 
 struct GameExitSnapshotCache {
-    private var playing: GameExitSnapshot?
+    private var cached: GameExitSnapshot?
     private var nextFullScan: TimeInterval = 0
 
     mutating func read(now: TimeInterval, isCurrent: (WatchedProcess) -> Bool,
+                       canReuseLogin: () -> Bool,
                        refresh: () -> GameExitSnapshot?) -> GameExitSnapshot? {
-        if let playing, now < nextFullScan,
-           playing.games.allSatisfy(isCurrent), playing.launchers.allSatisfy(isCurrent) {
-            return playing
+        if let cached, now < nextFullScan {
+            if !cached.games.isEmpty {
+                if cached.games.allSatisfy(isCurrent) { return cached }
+            } else if cached.launchers.allSatisfy(isCurrent), canReuseLogin() {
+                return cached
+            }
         }
 
         let fresh = refresh()
-        if let fresh, !fresh.games.isEmpty {
-            playing = fresh
-            nextFullScan = now + 30
+        if let fresh, !fresh.games.isEmpty || !fresh.launchers.isEmpty {
+            cached = fresh
+            // During login or downloads, look for a newly visible game every
+            // tick and revalidate every five seconds even if it is hidden.
+            nextFullScan = now + (fresh.games.isEmpty ? 5 : 30)
         } else {
-            // Login, uncertain snapshots, and game exits always need a live scan.
-            playing = nil
+            cached = nil
         }
         return fresh
     }
@@ -94,6 +101,9 @@ final class GameExitMonitor {
             guard let self else { return }
             let snapshot = self.snapshotCache.read(now: ProcessInfo.processInfo.systemUptime,
                                                    isCurrent: self.processes.isCurrent,
+                                                   canReuseLogin: {
+                                                       self.tracker.awaitingFirstGame && !self.processes.hasGameCandidate()
+                                                   },
                                                    refresh: self.processes.snapshot)
             if self.focusRecovery.shouldStart(for: snapshot) { onGame() }
             if self.tracker.finished(snapshot, now: ProcessInfo.processInfo.systemUptime, hasExited: self.processes.hasExited) {
@@ -102,6 +112,7 @@ final class GameExitMonitor {
             }
         }
         self.timer = timer
+        timer.tolerance = 0.1
         RunLoop.main.add(timer, forMode: .common)
     }
 

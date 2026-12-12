@@ -1,0 +1,7 @@
+--- a/dlls/winegstreamer/wg_format.c
++++ b/dlls/winegstreamer/wg_format.c
+@@ -634 +634,3 @@
+-        if (gst_video_info_from_caps(&info, caps))
++        /* A decoder pad can advertise several raw formats before negotiation.
++         * Leave the format unknown until the caps describe one concrete stream. */
++        if (gst_caps_is_fixed(caps) && gst_video_info_from_caps(&info, caps))

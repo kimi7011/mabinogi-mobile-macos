@@ -1,10 +1,12 @@
-# 繁體注音與 Dock 相容元件
+# 繁體注音、Dock 與影片相容元件
 
-正式版使用 CodeWeavers 公開的 CrossOver 26.3.0 Wine 原始碼。注音修正處理輸入焦點、組字完成、取消與 Enter 按鍵。Dock 修正在 Nexon 主視窗縮小前收起程式圖示，由 macOS 保留可還原的視窗縮圖。Wine 依 LGPL 2.1 或更新版本提供，完整授權見 `wine/COPYING.LIB`。[CrossOver 原始碼](https://www.codeweavers.com/crossover/source)
+使用 CodeWeavers 公開的 CrossOver 26.3.0 Wine 原始碼。注音修正處理輸入焦點、組字完成、取消與 Enter 按鍵。Dock 修正在 Nexon 主視窗縮小前收起程式圖示，由 macOS 保留可還原的視窗縮圖，並避免 `rpcss.exe` 取得獨立圖示。啟動器會從已安裝的 CrossOver 補齊本機副本需要的圓角遮罩。Wine 依 LGPL 2.1 或更新版本提供，完整授權見 `wine/COPYING.LIB`。[CrossOver 原始碼](https://www.codeweavers.com/crossover/source)
 
-從專案根目錄執行 `bash input/zhuyin/build.sh` 會下載並核對原始碼、套用修正，然後將 `imm32.dll` 和 `winemac.so` 放在 `Support/ime`。若已下載官方壓縮檔，可將 `CROSSOVER_SOURCE_ARCHIVE` 設成其完整路徑。
+影片解碼器可能同時列出多種可用格式。影片修正讓 Wine 等格式確認後才讀取影格資訊，避免觸發 `gst_video_info_from_caps` 的檢查。只會在 CrossOver 26.3.0.39832 且原始元件校驗值相符時，替換啟動器本機副本裡的 `winegstreamer.so`。
 
-GitHub Release 內的 `Mabinogi-Wine-IME-source.tar.gz` 包含已套用修正的完整 Wine 原始碼。準備 Xcode Command Line Tools、Bison 3、Flex 和 MinGW-w64，解壓縮後可以直接建置。
+從專案根目錄執行 `bash input/zhuyin/build.sh` 會下載並核對原始碼、套用修正，然後將 `imm32.dll`、`winemac.so` 和 `winegstreamer.so` 放在 `Support/ime`。若已下載官方壓縮檔，可將 `CROSSOVER_SOURCE_ARCHIVE` 設成其完整路徑。
+
+GitHub Release 內的 `Mabinogi-Wine-IME-source.tar.gz` 包含已套用修正的完整 Wine 原始碼。準備 Xcode Command Line Tools、Bison 3、Flex、MinGW-w64 和 zstd，以 Bash 執行以下步驟。隨附的 `gstreamer-sdk.sh` 從 conda-forge 下載並核對 macOS x86_64 的 GStreamer 1.24.4 與 GLib 2.78.4 開發檔案，僅用於編譯和連結。執行時使用 CrossOver 隨附的函式庫。
 
 ```sh
 src="$(cd wine && pwd)"
@@ -16,15 +18,17 @@ make -j6 dlls/imm32/x86_64-windows/imm32.dll
 SOURCE_DATE_EPOCH=1796983498 x86_64-w64-mingw32-strip --strip-debug \
     -o ../imm32.dll dlls/imm32/x86_64-windows/imm32.dll
 cd ../mac
+source ../gstreamer-sdk.sh
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 ac_cv_lib_soname_MoltenVK=libMoltenVK.dylib \
 CC="$(xcrun -f clang) -arch x86_64 -mmacosx-version-min=12.0" \
 CXX="$(xcrun -f clang++) -arch x86_64 -mmacosx-version-min=12.0" \
     "$src/configure" --build="$(uname -m)-apple-darwin" --host=x86_64-apple-darwin \
-    --with-wine-tools="$(cd ../tools && pwd)" --enable-archs=x86_64 --without-x --without-freetype --disable-tests
-make -j6 dlls/winemac.drv/winemac.so
-cp dlls/winemac.drv/winemac.so ../winemac.so
+    --with-wine-tools="$(cd ../tools && pwd)" --enable-archs=x86_64 --without-x --without-freetype --disable-tests --with-gstreamer
+make -j6 dlls/winemac.drv/winemac.so dlls/winegstreamer/winegstreamer.so
+cp dlls/winemac.drv/winemac.so dlls/winegstreamer/winegstreamer.so ../
 codesign --force --sign - --timestamp=none ../winemac.so
+codesign --force --sign - --timestamp=none ../winegstreamer.so
 ```
 
 從專案發行時，可將 `IME_SOURCE_OUTPUT` 設成 `Mabinogi-Wine-IME-source.tar.gz` 的完整輸出路徑，再執行建置腳本，一併匯出對應原始碼。

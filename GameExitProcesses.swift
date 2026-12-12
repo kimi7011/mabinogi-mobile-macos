@@ -127,18 +127,32 @@ struct GameExitProcesses {
         userTemporaryDirectory = Self.systemTemporaryDirectory()
     }
 
+    // A scheduling hint only. A match still needs a bottle-specific scan.
+    static func hasApplicationCandidate(_ executable: URL) -> Bool {
+        let name = executable.lastPathComponent.lowercased()
+        return NSWorkspace.shared.runningApplications.contains {
+            $0.activationPolicy == .regular && $0.executableURL?.lastPathComponent.lowercased() == name
+        }
+    }
+
+    func hasGameCandidate() -> Bool {
+        Self.hasApplicationCandidate(bottle.taiwanGameExecutable)
+    }
+
     func snapshot() -> GameExitSnapshot? {
-        guard case let .available(launcher) = executable(at: bottle.executable),
-              let launchers = processes(mapping: launcher, requireLauncherApplication: true) else { return nil }
+        // We need Nexon only while waiting for login or checking an idle legacy client.
+        // A live game already rules out a restart.
         switch executable(at: bottle.taiwanGameExecutable) {
         case let .available(game):
             guard let games = processes(mapping: game, requireLauncherApplication: false) else { return nil }
-            return GameExitSnapshot(games: games, launchers: launchers)
-        case .missing:
-            return GameExitSnapshot(games: [], launchers: launchers)
+            if !games.isEmpty { return GameExitSnapshot(games: games, launchers: []) }
+        case .missing: break
         case .unknown:
             return nil
         }
+        guard case let .available(launcher) = executable(at: bottle.executable),
+              let launchers = processes(mapping: launcher, requireLauncherApplication: true) else { return nil }
+        return GameExitSnapshot(games: [], launchers: launchers)
     }
 
     func hasExited(_ identity: WatchedProcess) -> Bool {

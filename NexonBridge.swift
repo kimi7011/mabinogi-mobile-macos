@@ -160,47 +160,40 @@ enum BottleBootConfig {
             values[key] = value
         }
 
-        var lines: [String] = []
-        var seen = Set<String>()
-        for item in order {
-            if item.hasPrefix("#") {
-                lines.append(item)
-                continue
-            }
-            guard let value = values[item], !seen.contains(item) else { continue }
-            seen.insert(item)
-            lines.append("\(item)=\(value)")
-        }
-        for (key, value) in updates where !seen.contains(key) {
-            lines.append("\(key)=\(value)")
+        let lines = order.map { key in
+            values[key].map { "\(key)=\($0)" } ?? key
         }
         return lines.joined(separator: "\n") + "\n"
     }
 
     static func apply(to bottle: NexonBottle) throws {
-        let file = bottle.taiwanBootConfig
+        let chunks = recommendedShaderChunks()
+        let workers = recommendedJobWorkers()
+        try updateSettings(at: bottle.taiwanBootConfig) {
+            configurationOptimizing($0, chunks: chunks, workers: workers)
+        }
+    }
+}
+
+/// Retry once if CrossOver or the game saved a newer configuration during the edit.
+private func updateSettings(at file: URL, edit: (String) -> String) throws {
+    for _ in 0..<2 {
         let resource = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard resource.isRegularFile == true, resource.isSymbolicLink != true else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        let chunks = recommendedShaderChunks()
-        let workers = recommendedJobWorkers()
-        for _ in 0..<2 {
-            let original = try Data(contentsOf: file)
-            guard let source = String(data: original, encoding: .utf8) else {
-                throw CocoaError(.fileReadInapplicableStringEncoding)
-            }
-            let updated = Data(configurationOptimizing(source, chunks: chunks, workers: workers).utf8)
-            guard updated != original else { return }
-            guard FileManager.default.isWritableFile(atPath: file.path) else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-            guard try Data(contentsOf: file) == original else { continue }
-            try updated.write(to: file, options: .atomic)
-            return
+        let original = try Data(contentsOf: file)
+        guard let source = String(data: original, encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
         }
-        throw CocoaError(.fileWriteUnknown)
+        let updated = Data(edit(source).utf8)
+        guard updated != original else { return }
+        guard FileManager.default.isWritableFile(atPath: file.path) else { throw CocoaError(.fileWriteNoPermission) }
+        guard try Data(contentsOf: file) == original else { continue }
+        try updated.write(to: file, options: .atomic)
+        return
     }
+    throw CocoaError(.fileWriteUnknown)
 }
 
 enum BottleVideoClips {
@@ -241,17 +234,18 @@ enum BottleVideoClips {
 
     static func relativeClipPath(from downloading: URL, root: URL) -> String? {
         guard let final = finalMP4URL(from: downloading) else { return nil }
-        let rootPath = root.standardizedFileURL.path
-        let finalPath = final.standardizedFileURL.path
-        guard finalPath.hasPrefix(rootPath + "/") || finalPath == rootPath else { return nil }
-        return String(finalPath.dropFirst(rootPath.count + 1))
+        // Directory enumeration can expand /var to /private/var.
+        let base = root.resolvingSymlinksInPath().pathComponents
+        let parent = final.deletingLastPathComponent().resolvingSymlinksInPath().pathComponents
+        guard parent.starts(with: base) else { return nil }
+        return (parent.dropFirst(base.count) + [final.lastPathComponent]).joined(separator: "/")
     }
 
     static func cdnURL(forRelativePath relative: String) -> URL? {
         URL(string: cdnBase + "/" + relative)
     }
 
-    static func mp4PayloadComplete(at file: URL) -> Bool {
+    static func mp4PayloadComplete(at file: URL, transferComplete: Bool = false) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd(), size >= 16 else { return false }
@@ -270,9 +264,10 @@ enum BottleVideoClips {
             } else if size32 == 0 {
                 boxSize = size - offset
             }
-            guard boxSize >= headerLength, offset + boxSize <= size else { return false }
+            guard boxSize >= headerLength, boxSize <= size - offset else { return false }
             let next = offset + boxSize
-            if type == "mdat" { return next == size }
+            // A zero-sized box runs to EOF, even in a truncated download.
+            if type == "mdat" { return next == size && boxSize > headerLength && (size32 != 0 || transferComplete) }
             offset = next
         }
         return false
@@ -283,7 +278,8 @@ enum BottleVideoClips {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: curlPath)
         task.arguments = [
-            "-fsSL", "--retry", "3", "--retry-delay", "1",
+            "--disable", "-fsSL", "--globoff", "--proto", "=https",
+            "--connect-timeout", "5", "--max-time", "45",
             "-C", "-", "-o", partial.path, remote.absoluteString,
         ]
         task.standardOutput = FileHandle.nullDevice
@@ -297,79 +293,100 @@ enum BottleVideoClips {
         }
     }
 
-    /// Completes stuck `*.mp4.downloading` lobby clips so empty green promo frames can render.
-    @discardableResult
-    static func recoverIncompleteDownloads(in bottle: NexonBottle) -> Int {
+    private struct ClipState: Equatable {
+        let inode: ino_t
+        let size: off_t
+        let modified: Int
+        let nanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    // Unity can resume a clip itself while Wine starts. Never pass its live
+    // download to curl or overwrite a newer file with an earlier repair.
+    static func recoverIncompleteDownloads(in bottle: NexonBottle,
+                                           resume: (URL, URL) -> Bool = resumeDownload) {
         let fm = FileManager.default
-        var recovered = 0
         for root in videoClipsRoots(in: bottle) {
-            guard let enumerator = fm.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for case let file as URL in enumerator {
-                guard file.lastPathComponent.hasSuffix(downloadingSuffix) else { continue }
+            guard let files = fm.enumerator(at: root, includingPropertiesForKeys: [],
+                                            options: [.skipsHiddenFiles]) else { continue }
+            for case let file as URL in files {
                 guard let final = finalMP4URL(from: file),
                       let relative = relativeClipPath(from: file, root: root),
-                      let remote = cdnURL(forRelativePath: relative) else { continue }
-                if fm.fileExists(atPath: final.path), mp4PayloadComplete(at: final) {
-                    try? fm.removeItem(at: file)
-                    continue
-                }
-                if !resumeDownload(from: remote, to: file) { continue }
-                guard mp4PayloadComplete(at: file) else { continue }
-                try? fm.removeItem(at: final)
+                      let remote = cdnURL(forRelativePath: relative),
+                      let partial = ClipState(file) else { continue }
+                let prior = ClipState(final)
+                if prior != nil, mp4PayloadComplete(at: final, transferComplete: true) { continue }
+                let stage = file.deletingLastPathComponent().appendingPathComponent(".mabi-" + UUID().uuidString)
+                defer { try? fm.removeItem(at: stage) }
                 do {
-                    try fm.moveItem(at: file, to: final)
-                    recovered += 1
+                    try fm.copyItem(at: file, to: stage)
+                    guard ClipState(stage) != nil, ClipState(file) == partial else { continue }
+                    if !mp4PayloadComplete(at: stage) {
+                        guard resume(remote, stage), mp4PayloadComplete(at: stage, transferComplete: true) else { continue }
+                    }
+                    guard ClipState(file) == partial, ClipState(final) == prior else { continue }
+                    if prior == nil {
+                        try fm.moveItem(at: stage, to: final)
+                    } else {
+                        guard rename(stage.path, final.path) == 0 else { continue }
+                    }
+                    if ClipState(file) == partial { try fm.removeItem(at: file) }
                 } catch {
+                    // A missing or busy clip can be retried on the next launch.
                     continue
                 }
             }
         }
-        return recovered
     }
 }
 
 enum BottleWebView {
     static let originalName = "cefhelper.mabinogi-original.exe"
-    /// Shared by cefhelper + Vuplex wrappers (`*mabinogi-original.exe`).
-    static let wrapperMarker = "mabinogi-original.exe"
-    /// Stale DXVK/wined3d copies beside CEF break DXMT shared textures with Unity — remove them.
-    static let graphicsProxyNames = ["d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d10.dll", "d3d10core.dll", "d3d12.dll"]
-    private static let maximumWrapperBytes = 256 * 1024
+    /// Stale DXVK/wined3d copies beside CEF break DXMT shared textures with Unity.
+    private static let graphicsProxyNames = ["d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d10.dll", "d3d10core.dll", "d3d12.dll"]
 
-    static func wrapperURL() -> URL? {
+    private static func wrapperURL(_ name: String) -> URL? {
         let fm = FileManager.default
-        let bundled = Bundle.main.url(forResource: "cefhelper-wrapper", withExtension: "pe")
-        if let bundled, fm.isReadableFile(atPath: bundled.path) { return bundled }
-        let beside = URL(fileURLWithPath: CommandLine.arguments[0])
-            .deletingLastPathComponent()
-            .appendingPathComponent("cefhelper-wrapper.pe")
+        if let bundled = Bundle.main.url(forResource: name, withExtension: "pe"),
+           fm.isReadableFile(atPath: bundled.path) { return bundled }
+        let beside = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+            .appendingPathComponent(name + ".pe")
         if fm.isReadableFile(atPath: beside.path) { return beside }
-        let support = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .appendingPathComponent("Support/cefhelper-wrapper.pe")
+        let support = URL(fileURLWithPath: #file).deletingLastPathComponent()
+            .appendingPathComponent("Support/" + name + ".pe")
         return fm.isReadableFile(atPath: support.path) ? support : nil
     }
 
-    static func dxvkWindowsDirectory(wine: URL) -> URL {
-        wine.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("lib/dxvk/x86_64-windows", isDirectory: true)
+    static func isInstalledWrapper(at helper: URL, source: URL? = wrapperURL("cefhelper-wrapper")) -> Bool {
+        guard let source else { return false }
+        return FileManager.default.contentsEqual(atPath: helper.path, andPath: source.path)
     }
 
-    static func isInstalledWrapper(at helper: URL) -> Bool {
-        guard let data = try? Data(contentsOf: helper, options: [.mappedIfSafe]),
-              data.count <= maximumWrapperBytes,
-              String(decoding: data, as: UTF8.self).contains(wrapperMarker)
-                || data.range(of: Data(wrapperMarker.utf8)) != nil else {
-            return false
+    private static func installWrapper(_ source: URL, at executable: URL, backup: URL) throws {
+        guard !isInstalledWrapper(at: executable, source: source) else { return }
+        let payload = try Data(contentsOf: source)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: backup.path) {
+            let original = try backup.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard original.isRegularFile == true, original.isSymbolicLink != true else {
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
+        } else {
+            // Retain the first original across game updates and failed replacements.
+            try fm.copyItem(at: executable, to: backup)
         }
-        return true
+        try payload.write(to: executable, options: .atomic)
     }
 
-    static func removeGraphicsProxies(from directory: URL) throws {
+    private static func removeGraphicsProxies(from directory: URL) throws {
         let fm = FileManager.default
         for name in graphicsProxyNames {
             let target = directory.appendingPathComponent(name)
@@ -378,123 +395,98 @@ enum BottleWebView {
         }
     }
 
-    static func installDllOverrides(into bottle: NexonBottle) throws {
+    private static func configureWineBrowser(in bottle: NexonBottle) throws {
         let file = bottle.directory.appendingPathComponent("user.reg")
         guard FileManager.default.isReadableFile(atPath: file.path) else { return }
         var text = try String(contentsOf: file, encoding: .utf8)
-        let timestamp = String(Int(Date().timeIntervalSince1970))
-        var changed = false
-        // Route http(s) ShellExecute through macOS `open` so TOY inpay can
-        // fall back to Safari/Chrome when the in-game CEF surface stays blank.
+        // Route ShellExecute through macOS if the in-game CEF surface stays blank.
         let browserSection = "[Software\\\\Wine\\\\WineBrowser]"
-        if !text.contains(browserSection) {
-            let block = """
+        guard !text.contains(browserSection) else { return }
+        if !text.hasSuffix("\n") { text += "\n" }
+        text += """
 
-            \(browserSection) \(timestamp)
-            "Browsers"="open,/usr/bin/open,safari,firefox,chrome,chromium,mozilla"
+        \(browserSection) \(Int(Date().timeIntervalSince1970))
+        "Browsers"="open,/usr/bin/open,safari,firefox,chrome,chromium,mozilla"
 
-            """
-            if !text.hasSuffix("\n") { text += "\n" }
-            text += block
-            changed = true
-        }
-        if changed {
-            try text.write(to: file, atomically: true, encoding: .utf8)
-        }
+        """
+        try text.write(to: file, atomically: true, encoding: .utf8)
     }
 
     /// Game ships `Vuplex WebView.vuplex` but the plugin looks for `Vuplex WebView.exe`.
-    static func ensureVuplexExecutable(in bottle: NexonBottle, wine: URL? = nil) throws {
+    private static func ensureVuplexExecutable(in bottle: NexonBottle) throws {
         let dir = bottle.taiwanVuplexChromiumDirectory
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: dir.path, isDirectory: &isDirectory), isDirectory.boolValue else { return }
         let exe = bottle.taiwanVuplexWebViewExecutable
         let vuplex = dir.appendingPathComponent("Vuplex WebView.vuplex")
-        let original = dir.appendingPathComponent("Vuplex WebView.mabinogi-original.exe")
         if !fm.isReadableFile(atPath: exe.path), fm.isReadableFile(atPath: vuplex.path) {
             try fm.copyItem(at: vuplex, to: exe)
         }
         try removeGraphicsProxies(from: dir)
-        guard let wrapper64 = Bundle.main.url(forResource: "vuplex-wrapper", withExtension: "pe")
-                ?? {
-                    let support = URL(fileURLWithPath: #file)
-                        .deletingLastPathComponent()
-                        .appendingPathComponent("Support/vuplex-wrapper.pe")
-                    return fm.isReadableFile(atPath: support.path) ? support : nil
-                }()
-        else { return }
-        let wrapperPayload = try Data(contentsOf: wrapper64)
-        let exeMeta = try? exe.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard exeMeta?.isRegularFile == true, exeMeta?.isSymbolicLink != true else { return }
-        let originalMeta = try? original.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        if originalMeta?.isRegularFile == true {
-            if isInstalledWrapper(at: exe),
-               let installed = try? Data(contentsOf: exe), installed == wrapperPayload {
-                return
-            }
-            try fm.removeItem(at: exe)
-            try wrapperPayload.write(to: exe, options: .atomic)
-            return
-        }
-        if isInstalledWrapper(at: exe),
-           let installed = try? Data(contentsOf: exe), installed == wrapperPayload {
-            return
-        }
-        // Prefer preserving .vuplex as pristine; move current .exe aside.
-        try fm.moveItem(at: exe, to: original)
-        do {
-            try wrapperPayload.write(to: exe, options: .atomic)
-        } catch {
-            try? fm.moveItem(at: original, to: exe)
-            throw error
-        }
+        guard let wrapper = wrapperURL("vuplex-wrapper"),
+              let meta = try? exe.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              meta.isRegularFile == true, meta.isSymbolicLink != true else { return }
+        try installWrapper(wrapper, at: exe, backup: dir.appendingPathComponent("Vuplex WebView.mabinogi-original.exe"))
     }
 
-    static func apply(to bottle: NexonBottle, wine: URL? = nil) throws {
-        try ensureVuplexExecutable(in: bottle, wine: wine)
-        guard let wrapperSource = wrapperURL() else {
-            throw CocoaError(.fileNoSuchFile)
-        }
+    static func apply(to bottle: NexonBottle) throws {
+        try ensureVuplexExecutable(in: bottle)
+        guard let wrapper = wrapperURL("cefhelper-wrapper") else { throw CocoaError(.fileNoSuchFile) }
         let helper = bottle.taiwanToyWebViewHelper
         let toyDir = helper.deletingLastPathComponent()
-        let original = toyDir.appendingPathComponent(originalName)
-        let files = FileManager.default
-        let helperMeta = try helper.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard helperMeta.isRegularFile == true, helperMeta.isSymbolicLink != true else {
+        let meta = try helper.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard meta.isRegularFile == true, meta.isSymbolicLink != true else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         try removeGraphicsProxies(from: toyDir)
-        try installDllOverrides(into: bottle)
-        let wrapperPayload = try Data(contentsOf: wrapperSource)
-        let originalMeta = try? original.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        if originalMeta?.isRegularFile == true {
-            guard originalMeta?.isSymbolicLink != true else { throw CocoaError(.fileWriteInvalidFileName) }
-            if isInstalledWrapper(at: helper),
-               let installed = try? Data(contentsOf: helper), installed == wrapperPayload {
-                return
+        try configureWineBrowser(in: bottle)
+        try installWrapper(wrapper, at: helper, backup: toyDir.appendingPathComponent(originalName))
+    }
+}
+
+private enum BottleEnvironment {
+    private static let sectionHeader = try! NSRegularExpression(pattern: #"^\[(.*)\][ \t]*(?:;[^\]]*)?$"#)
+
+    static func setting(_ setting: String, for key: NSRegularExpression, in source: String) -> String {
+        var inEnvironment = false
+        var environmentEnd: String.Index?
+        var found = false
+        var edits: [(range: NSRange, value: String)] = []
+        source.enumerateSubstrings(in: source.startIndex..<source.endIndex, options: .byLines) { text, range, lineRange, _ in
+            guard let text else { return }
+            let line = text.trimmingCharacters(in: .whitespaces)
+            if let header = sectionHeader.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
+                inEnvironment = (line as NSString).substring(with: header.range(at: 1)).lowercased() == "environmentvariables"
             }
-            // Game update restored cefhelper.exe, or wrapper binary changed.
-            try files.removeItem(at: helper)
-            try wrapperPayload.write(to: helper, options: .atomic)
-            return
+            guard inEnvironment else { return }
+            environmentEnd = lineRange.upperBound
+            guard let entry = key.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return }
+            found = true
+            let original = text as NSString
+            let comment = entry.range(at: 2)
+            let value = original.substring(with: entry.range(at: 1)) + setting +
+                (comment.location == NSNotFound ? "" : original.substring(with: comment))
+            if value != text { edits.append((NSRange(range, in: source), value)) }
         }
-        if isInstalledWrapper(at: helper),
-           let installed = try? Data(contentsOf: helper), installed == wrapperPayload {
-            return
+
+        if found {
+            guard !edits.isEmpty else { return source }
+            let updated = NSMutableString(string: source)
+            for edit in edits.reversed() { updated.replaceCharacters(in: edit.range, with: edit.value) }
+            return updated as String
         }
-        try files.moveItem(at: helper, to: original)
-        do {
-            try wrapperPayload.write(to: helper, options: .atomic)
-        } catch {
-            try? files.moveItem(at: original, to: helper)
-            throw error
-        }
+
+        let newline = source.contains("\r\n") ? "\r\n" : "\n"
+        let insertion = environmentEnd ?? source.endIndex
+        let before = source[..<insertion]
+        let separator = before.isEmpty || before.utf8.last == 10 ? "" : newline
+        let header = environmentEnd == nil ? "[EnvironmentVariables]" + newline : ""
+        return before + separator + header + setting + newline + source[insertion...]
     }
 }
 
 enum BottleGraphics {
-    private static let sectionHeader = try! NSRegularExpression(pattern: #"^\[(.*)\][ \t]*(?:;[^\]]*)?$"#)
     private static let backendSetting = try! NSRegularExpression(
         pattern: #"^([ \t]*)(?:"CX_GRAPHICS_BACKEND"|CX_GRAPHICS_BACKEND)[ \t]*=[ \t]*(?:"(?:[^"\\]|\\.)*"([ \t]*;.*)?[ \t]*|.*)$"#,
         options: .caseInsensitive
@@ -517,61 +509,11 @@ enum BottleGraphics {
     }
 
     static func configurationSelectingDXMT(_ source: String) -> String {
-        var inEnvironment = false
-        var environmentEnd: String.Index?
-        var foundBackend = false
-        var edits: [(range: NSRange, value: String)] = []
-        source.enumerateSubstrings(in: source.startIndex..<source.endIndex, options: .byLines) { text, range, lineRange, _ in
-            guard let text else { return }
-            let line = text.trimmingCharacters(in: .whitespaces)
-            if let header = sectionHeader.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
-                inEnvironment = (line as NSString).substring(with: header.range(at: 1)).lowercased() == "environmentvariables"
-            }
-            guard inEnvironment else { return }
-            environmentEnd = lineRange.upperBound
-            guard let entry = backendSetting.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return }
-            foundBackend = true
-            let original = text as NSString
-            let comment = entry.range(at: 2)
-            let value = original.substring(with: entry.range(at: 1)) + dxmtSetting +
-                (comment.location == NSNotFound ? "" : original.substring(with: comment))
-            if value != text { edits.append((NSRange(range, in: source), value)) }
-        }
-
-        if foundBackend {
-            guard !edits.isEmpty else { return source }
-            let updated = NSMutableString(string: source)
-            for edit in edits.reversed() { updated.replaceCharacters(in: edit.range, with: edit.value) }
-            return updated as String
-        }
-
-        let newline = source.contains("\r\n") ? "\r\n" : "\n"
-        let insertion = environmentEnd ?? source.endIndex
-        let before = source[..<insertion]
-        let separator = before.isEmpty || before.utf8.last == 10 ? "" : newline
-        let header = environmentEnd == nil ? "[EnvironmentVariables]" + newline : ""
-        return before + separator + header + dxmtSetting + newline + source[insertion...]
+        BottleEnvironment.setting(dxmtSetting, for: backendSetting, in: source)
     }
 
     static func applyDXMT(to bottle: NexonBottle) throws {
-        let file = bottle.directory.appendingPathComponent("cxbottle.conf")
-        let resource = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard resource.isRegularFile == true, resource.isSymbolicLink != true else {
-            throw CocoaError(.fileWriteInvalidFileName)
-        }
-
-        // Re-read if CrossOver saved changes while we were preparing the update.
-        for _ in 0..<2 {
-            let original = try Data(contentsOf: file)
-            guard let source = String(data: original, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
-            let updated = Data(configurationSelectingDXMT(source).utf8)
-            guard updated != original else { return }
-            guard FileManager.default.isWritableFile(atPath: file.path) else { throw CocoaError(.fileWriteNoPermission) }
-            guard try Data(contentsOf: file) == original else { continue }
-            try updated.write(to: file, options: .atomic)
-            return
-        }
-        throw CocoaError(.fileWriteUnknown)
+        try updateSettings(at: bottle.directory.appendingPathComponent("cxbottle.conf"), edit: configurationSelectingDXMT)
     }
 }
 
@@ -612,7 +554,6 @@ enum BottleMediaFoundation {
         pattern: #"^([ \t]*)(?:"WINEDLLOVERRIDES"|WINEDLLOVERRIDES)[ \t]*=[ \t]*(?:"(?:[^"\\]|\\.)*"([ \t]*;.*)?[ \t]*|.*)$"#,
         options: .caseInsensitive
     )
-    private static let sectionHeader = try! NSRegularExpression(pattern: #"^\[(.*)\][ \t]*(?:;[^\]]*)?$"#)
 
     static func installPatchedDLLs(into directory: URL) throws {
         let fm = FileManager.default
@@ -634,68 +575,11 @@ enum BottleMediaFoundation {
         }
     }
 
-    static func configurationEnablingOverrides(_ source: String) -> String {
-        var inEnvironment = false
-        var environmentEnd: String.Index?
-        var found = false
-        var edits: [(range: NSRange, value: String)] = []
-        let wanted = #""WINEDLLOVERRIDES" = "\#(overrideValue)""#
-        source.enumerateSubstrings(in: source.startIndex..<source.endIndex, options: .byLines) { text, range, lineRange, _ in
-            guard let text else { return }
-            let line = text.trimmingCharacters(in: .whitespaces)
-            if let header = sectionHeader.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
-                inEnvironment = (line as NSString).substring(with: header.range(at: 1)).lowercased() == "environmentvariables"
-            }
-            guard inEnvironment else { return }
-            environmentEnd = lineRange.upperBound
-            guard let entry = overrideSetting.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return }
-            found = true
-            let original = text as NSString
-            let comment = entry.range(at: 2)
-            let value = original.substring(with: entry.range(at: 1)) + wanted +
-                (comment.location == NSNotFound ? "" : original.substring(with: comment))
-            if value != text { edits.append((NSRange(range, in: source), value)) }
-        }
-        if found {
-            guard !edits.isEmpty else { return source }
-            let updated = NSMutableString(string: source)
-            for edit in edits.reversed() { updated.replaceCharacters(in: edit.range, with: edit.value) }
-            return updated as String
-        }
-        let newline = source.contains("\r\n") ? "\r\n" : "\n"
-        let insertion = environmentEnd ?? source.endIndex
-        let before = source[..<insertion]
-        let separator = before.isEmpty || before.utf8.last == 10 ? "" : newline
-        let header = environmentEnd == nil ? "[EnvironmentVariables]" + newline : ""
-        return before + separator + header + wanted + newline + source[insertion...]
-    }
-
-    static func applyBottleOverrides(to bottle: NexonBottle) throws {
-        let file = bottle.directory.appendingPathComponent("cxbottle.conf")
-        let resource = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard resource.isRegularFile == true, resource.isSymbolicLink != true else {
-            throw CocoaError(.fileWriteInvalidFileName)
-        }
-        for _ in 0..<2 {
-            let original = try Data(contentsOf: file)
-            guard let source = String(data: original, encoding: .utf8) else {
-                throw CocoaError(.fileReadInapplicableStringEncoding)
-            }
-            let updated = Data(configurationEnablingOverrides(source).utf8)
-            guard updated != original else { return }
-            guard FileManager.default.isWritableFile(atPath: file.path) else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-            guard try Data(contentsOf: file) == original else { continue }
-            try updated.write(to: file, options: .atomic)
-            return
-        }
-        throw CocoaError(.fileWriteUnknown)
-    }
-
     static func apply(to bottle: NexonBottle) throws {
         try installPatchedDLLs(into: bottle.windowsSystem32)
-        try applyBottleOverrides(to: bottle)
+        try updateSettings(at: bottle.directory.appendingPathComponent("cxbottle.conf")) {
+            BottleEnvironment.setting(#""WINEDLLOVERRIDES" = "\#(overrideValue)""#, for: overrideSetting, in: $0)
+        }
     }
 
     static func mergingOverrides(_ existing: String?) -> String {
@@ -921,13 +805,13 @@ enum Launcher {
         try BottleGraphics.applyDXMT(to: bottle)
     }
 
-    static func configureWebView(wine: URL, bottle: NexonBottle, url: String) throws {
+    static func configureWebView(bottle: NexonBottle, url: String) throws {
         guard isTaiwanGameURL(url), bottle.hasTaiwanGame else { return }
         let helper = bottle.taiwanToyWebViewHelper
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: helper.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else { return }
-        try BottleWebView.apply(to: bottle, wine: wine)
+        try BottleWebView.apply(to: bottle)
     }
 
     static func configureBootConfig(bottle: NexonBottle, url: String) throws {
@@ -936,11 +820,6 @@ enum Launcher {
         guard FileManager.default.fileExists(atPath: bottle.taiwanBootConfig.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else { return }
         try BottleBootConfig.apply(to: bottle)
-    }
-
-    static func configureVideoClips(bottle: NexonBottle, url: String) {
-        guard isTaiwanGameURL(url) else { return }
-        _ = BottleVideoClips.recoverIncompleteDownloads(in: bottle)
     }
 
     static func configureMediaFoundation(bottle: NexonBottle, url: String) throws {
@@ -964,19 +843,11 @@ enum Launcher {
         return environment
     }
 
-    static func tcpBuffer(_ key: String) -> Int? {
-        let task = Process(), pipe = Pipe()
-        task.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
-        task.arguments = ["-n", key]
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-        do {
-            try task.run()
-            let output = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0 else { return nil }
-            return Int(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-        } catch { return nil }
+    private static func tcpBuffer(_ key: String) -> Int? {
+        var value: UInt32 = 0
+        var bytes = MemoryLayout.size(ofValue: value)
+        guard sysctlbyname(key, &value, &bytes, nil, 0) == 0, bytes == MemoryLayout.size(ofValue: value) else { return nil }
+        return Int(value)
     }
 
     static func tcpBuffersSufficient() -> Bool {
@@ -1121,19 +992,21 @@ enum AppRelease {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    static func latest(timeout: TimeInterval) -> Release? {
-        var request = URLRequest(url: latestAPI, timeoutInterval: timeout)
+    static func latest(completion: @escaping (Release?) -> Void) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: configuration)
+        var request = URLRequest(url: latestAPI)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("MabinogiMobileMac", forHTTPHeaderField: "User-Agent")
-        let done = DispatchSemaphore(value: 0)
-        var release: Release?
-        URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, _ in
-            defer { done.signal() }
-            guard (response as? HTTPURLResponse)?.statusCode == 200, let data, data.count <= 1 << 20 else { return }
-            release = parse(data)
+        session.dataTask(with: request) { data, response, _ in
+            guard (response as? HTTPURLResponse)?.statusCode == 200, let data, data.count <= 1 << 20 else {
+                completion(nil)
+                return
+            }
+            completion(parse(data))
         }.resume()
-        done.wait()
-        return release
+        session.finishTasksAndInvalidate()
     }
 }
 
@@ -1331,6 +1204,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     private var receivedURL = false
     private var handledLaunch = false
     private var jobs: [UUID: Process] = [:]
+    private var clipRepairs: Set<URL> = []
     private var gameExitMonitor: GameExitMonitor?
     private var startupRecovery: NexonStartupRecovery?
     private var legacyRestart: UUID?
@@ -1353,10 +1227,12 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             AppLocation.retireUserCopy(current: bundle)
             OfficialIcon.ensure(for: bundle)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, !self.receivedURL else { return }
             guard !self.moveIntoApplicationsIfNeeded() else { return }
-            self.checkForUpdate { self.launch(Launcher.gameURL) }
+            self.checkForUpdate {
+                if !self.receivedURL { self.launch(Launcher.gameURL) }
+            }
         }
     }
 
@@ -1403,9 +1279,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             proceed()
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let release = AppRelease.latest(timeout: 5)
+        AppRelease.latest { release in
             DispatchQueue.main.async {
+                guard !self.receivedURL else { return }
                 if release != nil { defaults.set(Date(), forKey: "LastUpdateCheck") }
                 guard let release, AppRelease.isNewer(release.version, than: AppRelease.currentVersion),
                       defaults.string(forKey: "SkippedUpdateVersion") != release.version else {
@@ -1645,6 +1521,13 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             fail("CrossOver 容器資料夾的路徑含有冒號", "CrossOver 的命令列會把冒號視為資料夾分隔符號。請在 CrossOver 的「系統整合」設定中選擇路徑沒有冒號的容器資料夾。")
             return
         }
+        if !CommandLine.arguments.contains("--choose-bottle"),
+           let path = UserDefaults.standard.string(forKey: "BottlePath"),
+           let saved = Launcher.nexonBottle(named: (path as NSString).lastPathComponent, in: root),
+           saved.directory.path == path {
+            prepareHandler { self.startClient(wine: wine, bottle: saved, url: url) }
+            return
+        }
         let bottles = Launcher.availableBottles(in: root)
         guard !bottles.isEmpty else {
             fail("找不到已安裝的 Nexon Launcher",
@@ -1661,7 +1544,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
 
     private func startClient(wine: URL, bottle: NexonBottle, url: String) {
         guard legacyRestart == nil else { return }
-        if Launcher.isTaiwanGameURL(url), jobs.isEmpty {
+        if Launcher.isTaiwanGameURL(url), jobs.isEmpty, GameExitProcesses.hasApplicationCandidate(bottle.executable) {
             let runtime = ZhuyinRuntime.installation(for: wine, useInput: !CommandLine.arguments.contains("--no-zhuyin"))
             let cachedWine = runtime.flatMap { $0.ready() ? $0.wine : nil }
             let processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: cachedWine)
@@ -1746,7 +1629,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             return
         }
         do {
-            try Launcher.configureWebView(wine: wine, bottle: bottle, url: url)
+            try Launcher.configureWebView(bottle: bottle, url: url)
         } catch {
             fail("無法套用課金網頁相容修正", "請確認容器「\(bottle.name)」內的 ToyWebView\\cefhelper.exe 可寫入，再重新開啟。遊戲更新後若再次全白，重開啟動器即可自動重套。\n\n\(error.localizedDescription)")
             return
@@ -1757,7 +1640,6 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             fail("無法套用角色載入加速設定", "請確認容器「\(bottle.name)」內的 MabinogiMobile_Data\\boot.config 可寫入，再重新開啟。\n\n\(error.localizedDescription)")
             return
         }
-        Launcher.configureVideoClips(bottle: bottle, url: url)
         do {
             try Launcher.configureMediaFoundation(bottle: bottle, url: url)
         } catch {
@@ -1818,6 +1700,15 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             jobs[id] = task
             try task.run()
             if playing {
+                if mayRestart, clipRepairs.insert(bottle.directory).inserted {
+                    DispatchQueue.global(qos: .utility).async {
+                        BottleVideoClips.recoverIncompleteDownloads(in: bottle)
+                        DispatchQueue.main.async {
+                            self.clipRepairs.remove(bottle.directory)
+                            self.terminateIfIdle()
+                        }
+                    }
+                }
                 activeGameWine = (bottle.directory, launchWine)
                 let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine)
                 gameExitMonitor = monitor
@@ -1862,7 +1753,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     }
 
     private func terminateIfIdle() {
-        if jobs.isEmpty && gameExitMonitor == nil && legacyRestart == nil && startupRecovery == nil { NSApp.terminate(nil) }
+        if jobs.isEmpty && clipRepairs.isEmpty && gameExitMonitor == nil && legacyRestart == nil && startupRecovery == nil {
+            NSApp.terminate(nil)
+        }
     }
 }
 
@@ -2033,20 +1926,20 @@ if CommandLine.arguments.contains("--self-test") {
         let savedOriginal = toy.appendingPathComponent(BottleWebView.originalName)
         let fakeGameHelper = Data(repeating: 0x41, count: 200_000) + Data("not-a-wrapper".utf8)
         try fakeGameHelper.write(to: helper)
-        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureWebView(bottle: bottle, url: Launcher.gameURL)
         precondition(FileManager.default.fileExists(atPath: savedOriginal.path))
         precondition(BottleWebView.isInstalledWrapper(at: helper))
         let firstOriginal = try Data(contentsOf: savedOriginal)
         precondition(firstOriginal == fakeGameHelper)
-        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureWebView(bottle: bottle, url: Launcher.gameURL)
         let afterIdempotent = try FileManager.default.attributesOfItem(atPath: helper.path)
         try fakeGameHelper.write(to: helper)
-        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureWebView(bottle: bottle, url: Launcher.gameURL)
         precondition(BottleWebView.isInstalledWrapper(at: helper))
         let restoredOriginal = try Data(contentsOf: savedOriginal)
         precondition(restoredOriginal == fakeGameHelper)
         precondition(afterIdempotent[.systemFileNumber] as? NSNumber != nil)
-        try Launcher.configureWebView(wine: fixtureWine, bottle: bottle, url: "nxl://play/12345")
+        try Launcher.configureWebView(bottle: bottle, url: "nxl://play/12345")
         precondition(BottleWebView.isInstalledWrapper(at: helper))
 
         let boot = bottle.taiwanBootConfig
@@ -2074,12 +1967,32 @@ if CommandLine.arguments.contains("--self-test") {
                 == BottleVideoClips.cdnBase + "/Trailers@zh/\(trailerName)")
         precondition(!BottleVideoClips.mp4PayloadComplete(at: partial))
         precondition(!BottleVideoClips.videoClipsRoots(in: bottle).isEmpty)
-        Launcher.configureVideoClips(bottle: bottle, url: "nxl://play/12345")
-        precondition(FileManager.default.fileExists(atPath: partial.path))
-        // Missing CDN object (404): recovery is best-effort and must not delete the stub.
-        Launcher.configureVideoClips(bottle: bottle, url: Launcher.gameURL)
-        precondition(FileManager.default.fileExists(atPath: partial.path))
-        precondition(!FileManager.default.fileExists(atPath: clipsRoot.appendingPathComponent(trailerName).path))
+        let final = clipsRoot.appendingPathComponent(trailerName)
+        let stub = try Data(contentsOf: partial)
+        // Simulate a failed CDN request and a concurrent game download offline.
+        BottleVideoClips.recoverIncompleteDownloads(in: bottle) { _, file in
+            precondition(file != partial)
+            try! Data("failed".utf8).write(to: file)
+            return false
+        }
+        precondition((try? Data(contentsOf: partial)) == stub)
+        let unbounded = stub + Data([0, 0, 0, 0, 109, 100, 97, 116, 1])
+        try unbounded.write(to: partial)
+        BottleVideoClips.recoverIncompleteDownloads(in: bottle) { _, _ in false }
+        precondition((try? Data(contentsOf: partial)) == unbounded && !FileManager.default.fileExists(atPath: final.path))
+        precondition(BottleVideoClips.mp4PayloadComplete(at: partial, transferComplete: true))
+        let complete = stub + Data([0, 0, 0, 9, 109, 100, 97, 116, 1])
+        BottleVideoClips.recoverIncompleteDownloads(in: bottle) { _, file in
+            try! complete.write(to: file)
+            try! complete.write(to: partial, options: .atomic)
+            return true
+        }
+        precondition(!FileManager.default.fileExists(atPath: final.path))
+        BottleVideoClips.recoverIncompleteDownloads(in: bottle) { _, _ in
+            preconditionFailure("A complete clip must not use the network")
+        }
+        precondition((try? Data(contentsOf: final)) == complete)
+        precondition(!FileManager.default.fileExists(atPath: partial.path))
 
         let system32 = bottle.windowsSystem32
         try FileManager.default.createDirectory(at: system32, withIntermediateDirectories: true)

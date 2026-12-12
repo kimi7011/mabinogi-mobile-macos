@@ -2,22 +2,32 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Prepare the Taiwan launch's private Wine copy with supported input and Dock modules.
+/// Prepare the Taiwan launch's private Wine copy with supported input, Dock and video modules.
 enum ZhuyinRuntime {
     static let build = "26.3.0.39832"
     enum Module: CaseIterable {
-        case input, dock
+        case input, dock, video
 
         var path: String {
-            self == .input ? "lib/wine/x86_64-windows/imm32.dll" : "lib/wine/x86_64-unix/winemac.so"
+            switch self {
+            case .input: return "lib/wine/x86_64-windows/imm32.dll"
+            case .dock: return "lib/wine/x86_64-unix/winemac.so"
+            case .video: return "lib/wine/x86_64-unix/winegstreamer.so"
+            }
         }
         var originalHash: String {
-            self == .input ? "c5b2908365fb11f110fc57e284c7cef2e1ce77728be804b3b265516d80d719ef" :
-                "a46e1c63a5096210626d64ef6c62ddea7632f95dbcf437b1a3bf006d43dcf532"
+            switch self {
+            case .input: return "c5b2908365fb11f110fc57e284c7cef2e1ce77728be804b3b265516d80d719ef"
+            case .dock: return "a46e1c63a5096210626d64ef6c62ddea7632f95dbcf437b1a3bf006d43dcf532"
+            case .video: return "1a1b12a5860447a3e9aa73d29c6a0686a0526c193cc863fd7cfab0a9eaa1c0d3"
+            }
         }
         var payload: URL? {
-            self == .input ? Bundle.main.url(forResource: "WineIME", withExtension: "dll") :
-                Bundle.main.url(forResource: "WineDock", withExtension: "so")
+            switch self {
+            case .input: return Bundle.main.url(forResource: "WineIME", withExtension: "dll")
+            case .dock: return Bundle.main.url(forResource: "WineDock", withExtension: "so")
+            case .video: return Bundle.main.url(forResource: "WineGStreamer", withExtension: "so")
+            }
         }
         var patchedHash: String {
             AppRelease.expectedDigest(in: manifest, for: (path as NSString).lastPathComponent) ?? ""
@@ -99,14 +109,18 @@ enum ZhuyinRuntime {
         guard lock >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(lock) }
         guard flock(lock, LOCK_EX) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        // Winemac looks two levels above CX_ROOT, outside the cloned runtime.
+        // Repair existing copies too, without rebuilding the whole Wine tree.
+        try prepareIconMask(for: install)
         if install.ready() { return install.wine }
 
         let stage = parent.appendingPathComponent(".prepare-" + UUID().uuidString, isDirectory: true)
         defer { try? files.removeItem(at: stage) }
-        // APFS shares data blocks. copyfile also supports a regular copy when
-        // the installed app and the user's cache are on different volumes.
+        // Clone the entire tree in one APFS operation. Keep the per-file
+        // fallback for other file systems or a CrossOver on another volume.
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW | COPYFILE_CLONE)
-        guard copyfile(install.source.path, stage.path, nil, flags) == 0 else {
+        guard clonefile(install.source.path, stage.path, UInt32(CLONE_NOFOLLOW)) == 0 ||
+                copyfile(install.source.path, stage.path, nil, flags) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
         for module in install.modules {
@@ -130,5 +144,22 @@ enum ZhuyinRuntime {
             try files.moveItem(at: stage, to: install.target)
         }
         return install.wine
+    }
+
+    private static func prepareIconMask(for install: Installation) throws {
+        func resources(_ root: URL) -> URL {
+            root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+        }
+        let source = resources(install.source).appendingPathComponent("app-icon-roundrect-mask.png")
+        guard regular(source) else { return }
+        let directory = resources(install.target)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let mask = directory.appendingPathComponent(source.lastPathComponent)
+        if regular(mask), files.contentsEqual(atPath: mask.path, andPath: source.path) { return }
+        try Data(contentsOf: source).write(to: mask, options: .atomic)
     }
 }

@@ -17,21 +17,18 @@ cp "$project_dir/NexonBridge.swift" "$stage/main.swift"
 wrapper_pe="$project_dir/Support/cefhelper-wrapper.pe"
 vuplex_pe="$project_dir/Support/vuplex-wrapper.pe"
 mkdir -p "$project_dir/Support"
-if [ ! -f "$wrapper_pe" ]; then
-    if ! command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
-        echo '找不到 Support/cefhelper-wrapper.pe，且未安裝 i686-w64-mingw32-gcc。' >&2
+# Both wrappers are built from the same source. Check the cached outputs as well.
+wrapper_checksums="$project_dir/Support/wrappers.sha256"
+if ! (cd "$project_dir" && shasum -a 256 -c "$wrapper_checksums" >/dev/null 2>&1); then
+    if ! command -v i686-w64-mingw32-gcc >/dev/null 2>&1 || ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+        echo '建置網頁相容元件需要 MinGW-w64。可執行 brew install mingw-w64。' >&2
         exit 1
     fi
     i686-w64-mingw32-gcc -O2 -s -mwindows -o "$wrapper_pe" "$project_dir/cefhelper-wrapper.c" -static
-fi
-if [ ! -f "$vuplex_pe" ]; then
-    if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-        echo '找不到 Support/vuplex-wrapper.pe，且未安裝 x86_64-w64-mingw32-gcc。' >&2
-        exit 1
-    fi
     x86_64-w64-mingw32-gcc -O2 -s -mwindows \
         -DREAL_NAME='"Vuplex WebView.mabinogi-original.exe"' \
         -o "$vuplex_pe" "$project_dir/cefhelper-wrapper.c" -static
+    (cd "$project_dir" && shasum -a 256 cefhelper-wrapper.c Support/cefhelper-wrapper.pe Support/vuplex-wrapper.pe > "$wrapper_checksums")
 fi
 cp "$wrapper_pe" "$app/Contents/Resources/cefhelper-wrapper.pe"
 cp "$vuplex_pe" "$app/Contents/Resources/vuplex-wrapper.pe"
@@ -41,17 +38,14 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Werror -static -s -mwindows -municode \
 bash "$project_dir/media/build.sh"
 bash "$project_dir/input/zhuyin/build.sh"
 cp "$project_dir/Support/ime/winemac.so" "$app/Contents/Resources/WineDock.so"
+cp "$project_dir/Support/ime/winegstreamer.so" "$app/Contents/Resources/WineGStreamer.so"
 cp "$project_dir/Support/ime/imm32.dll" "$app/Contents/Resources/WineIME.dll"
 cp "$project_dir/Support/ime/SHA256SUMS" "$app/Contents/Resources/WineIME-SHA256.txt"
 cp "$project_dir/input/zhuyin/"{wine-11-ime,crossover-26.3-ime,crossover-26.3-dock}.patch "$app/Contents/Resources/"
+cp "$project_dir/media/crossover-26.3-gstreamer.patch" "$app/Contents/Resources/"
 cp "$project_dir/Support/media/"{mfplat-native.dll,mfreadwrite-native.dll,Wine-LGPL.txt,SharedTextures-MIT.txt} \
     "$app/Contents/Resources/"
 cp "$project_dir/network-settings.sh" "$app/Contents/Resources/network-settings.sh"
-for dxvk_dll in dxvk-d3d11.dll dxvk-dxgi.dll; do
-    if [ -f "$project_dir/Support/$dxvk_dll" ]; then
-        cp "$project_dir/Support/$dxvk_dll" "$app/Contents/Resources/$dxvk_dll"
-    fi
-done
 if [ -n "${MABINOGI_ICON_PATH:-}" ]; then
     /usr/bin/iconutil -c iconset -o "$stage/CustomIcon.iconset" "$MABINOGI_ICON_PATH"
     mkdir -p "$app/Contents/Resources"

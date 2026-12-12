@@ -3,13 +3,15 @@ import Foundation
 
 func testZhuyinRuntime() {
     let fm = FileManager.default
-    let payload = Bundle.main.url(forResource: "WineIME", withExtension: "dll")!
-    precondition((try? AppRelease.sha256(of: payload)) == ZhuyinRuntime.Module.input.patchedHash)
+    for module in ZhuyinRuntime.Module.allCases {
+        guard let payload = module.payload else { preconditionFailure("Missing \(module.path)") }
+        precondition((try? AppRelease.sha256(of: payload)) == module.patchedHash)
+    }
     let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let root = temp.appendingPathComponent("CrossOver.app/Contents/SharedSupport/CrossOver")
     let wine = root.appendingPathComponent("bin/wine")
     let cache = temp.appendingPathComponent("private cache")
-    let relative = "lib/wine/x86_64-windows/imm32.dll"
+    let relative = ZhuyinRuntime.Module.input.path
     do {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: temp) }
@@ -29,7 +31,8 @@ func testZhuyinRuntime() {
         precondition(ZhuyinRuntime.installation(for: wine, in: cache) == nil)
         // Exercise the real supported DLL when CrossOver is installed, using
         // only temporary files. No Wine or game process is started here.
-        guard let installed = Launcher.wineURL(), ZhuyinRuntime.installation(for: installed) != nil else { return }
+        guard let installed = Launcher.wineURL(),
+              ZhuyinRuntime.installation(for: installed)?.modules.contains(.input) == true else { return }
         let original = installed.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(relative)
         try Data(contentsOf: original).write(to: root.appendingPathComponent(relative))
         try version("other")
@@ -41,10 +44,18 @@ func testZhuyinRuntime() {
         precondition(!install.ready())
         _ = try ZhuyinRuntime.prepare(install)
         let cached = install.target.appendingPathComponent(relative)
+        let sourceMask = info.deletingLastPathComponent().appendingPathComponent("Resources/app-icon-roundrect-mask.png")
+        let cachedMask = cache.deletingLastPathComponent().appendingPathComponent("Resources/app-icon-roundrect-mask.png")
+        try fm.createDirectory(at: sourceMask.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("mask".utf8).write(to: sourceMask)
+        _ = try ZhuyinRuntime.prepare(install)
+        precondition(fm.contentsEqual(atPath: sourceMask.path, andPath: cachedMask.path))
+        try Data("corrupt".utf8).write(to: cachedMask)
         let inode = try fm.attributesOfItem(atPath: cached.path)[.systemFileNumber] as! NSNumber
         _ = try ZhuyinRuntime.prepare(install)
         let next = try fm.attributesOfItem(atPath: cached.path)[.systemFileNumber] as! NSNumber
         precondition(install.ready() && inode == next)
+        precondition(fm.contentsEqual(atPath: sourceMask.path, andPath: cachedMask.path))
         let damaged = Data("damaged".utf8)
         try damaged.write(to: cached)
         precondition(!install.ready())
@@ -66,6 +77,18 @@ func testZhuyinRuntime() {
             precondition(item.ready())
         }
         precondition(fm.contentsEqual(atPath: dockOnly.target.appendingPathComponent(relative).path, andPath: original.path))
+        let video = ZhuyinRuntime.Module.video
+        let stockVideo = installed.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(video.path)
+        guard (try? AppRelease.sha256(of: stockVideo)) == video.originalHash else { return }
+        let localVideo = root.appendingPathComponent(video.path)
+        try fm.copyItem(at: stockVideo, to: localVideo)
+        let full = ZhuyinRuntime.installation(for: wine, in: cache)!
+        precondition(full.modules == [.input, .dock, .video] && full.target != both.target)
+        precondition(ZhuyinRuntime.installation(for: wine, useInput: false, in: cache)?.modules == [.dock, .video])
+        _ = try ZhuyinRuntime.prepare(full)
+        precondition(full.ready() && fm.contentsEqual(atPath: stockVideo.path, andPath: localVideo.path))
+        try damaged.write(to: localVideo, options: .atomic)
+        precondition(ZhuyinRuntime.installation(for: wine, in: cache)?.modules == [.input, .dock])
     } catch { preconditionFailure("Wine IME fixture: \(error)") }
 }
 
@@ -85,7 +108,8 @@ private func testGameExitSnapshotCache() {
     func check(_ time: TimeInterval, live: Set<WatchedProcess>, scan: GameExitSnapshot?,
                expect: GameExitSnapshot?, refreshed: Bool, line: UInt = #line) {
         var scans = 0
-        let result = cache.read(now: time, isCurrent: live.contains) { scans += 1; return scan }
+        let result = cache.read(now: time, isCurrent: live.contains,
+                                canReuseLogin: { !live.contains(game) }) { scans += 1; return scan }
         precondition(scans == (refreshed ? 1 : 0), "Unexpected scan count", file: #fileID, line: line)
         precondition(result?.games == expect?.games && result?.launchers == expect?.launchers,
                      "Unexpected snapshot", file: #fileID, line: line)
@@ -95,7 +119,7 @@ private func testGameExitSnapshotCache() {
     check(1, live: [], scan: empty, expect: empty, refreshed: true)
     check(2, live: [launcher], scan: login, expect: login, refreshed: true)
     check(3, live: [game], scan: gameOnly, expect: gameOnly, refreshed: true)
-    // Cache hits do not extend the deadline. Discover later launchers and games at 30 seconds.
+    // Cache hits do not extend the deadline. Discover additional games at 30 seconds.
     check(4, live: [game, launcher], scan: playing, expect: gameOnly, refreshed: false)
     check(32.99, live: [game, anotherGame, launcher], scan: bothGames, expect: gameOnly, refreshed: false)
     check(33, live: [game, anotherGame, launcher], scan: bothGames, expect: bothGames, refreshed: true)
@@ -103,15 +127,18 @@ private func testGameExitSnapshotCache() {
     let replacedGame = GameExitSnapshot(games: [newGame], launchers: [launcher])
     check(35, live: [newGame, launcher], scan: replacedGame, expect: replacedGame, refreshed: true)
     let replacedBoth = GameExitSnapshot(games: [newGame], launchers: [newLauncher])
-    check(36, live: [newGame, newLauncher], scan: replacedBoth, expect: replacedBoth, refreshed: true)
+    check(36, live: [newGame, newLauncher], scan: replacedBoth, expect: replacedGame, refreshed: false)
     // A failed identity check and an inconclusive full scan must discard prior state.
-    check(37, live: [newGame], scan: nil, expect: nil, refreshed: true)
+    check(37, live: [], scan: nil, expect: nil, refreshed: true)
     check(38, live: [newGame, newLauncher], scan: replacedBoth, expect: replacedBoth, refreshed: true)
     let idle = GameExitSnapshot(games: [], launchers: [newLauncher])
     check(39, live: [newLauncher], scan: idle, expect: idle, refreshed: true)
-    check(40, live: [newLauncher], scan: idle, expect: idle, refreshed: true)
-    check(41, live: [], scan: empty, expect: empty, refreshed: true)
-    check(42, live: [], scan: empty, expect: empty, refreshed: true)
+    check(40, live: [newLauncher], scan: idle, expect: idle, refreshed: false)
+    check(44, live: [newLauncher], scan: idle, expect: idle, refreshed: true)
+    check(45, live: [newLauncher, game], scan: gameOnly, expect: gameOnly, refreshed: true)
+    check(46, live: [newLauncher], scan: idle, expect: idle, refreshed: true)
+    check(47, live: [], scan: empty, expect: empty, refreshed: true)
+    check(48, live: [], scan: empty, expect: empty, refreshed: true)
 }
 
 func testGameExitTracker() {
