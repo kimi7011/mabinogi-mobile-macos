@@ -21,7 +21,12 @@ struct GameExitTracker {
         }
         lastSnapshotAt = now
         if !snapshot.games.isEmpty {
-            games.formUnion(snapshot.games)
+            // A replacement can arrive before the previous game disappears.
+            // Keep missing identities only until their exit is confirmed.
+            if games != snapshot.games {
+                games = games.filter { snapshot.games.contains($0) || !hasExited($0) }
+                games.formUnion(snapshot.games)
+            }
             gameMissingSince = nil
             return false
         }
@@ -87,7 +92,7 @@ struct GameExitSnapshotCache {
 final class GameExitMonitor {
     let processes: GameExitProcesses
     private var tracker: GameExitTracker
-    private var timer: Timer?
+    private(set) var timer: Timer?
     private var focusRecovery = GameFocusRecovery()
     private var snapshotCache = GameExitSnapshotCache()
 
@@ -96,7 +101,11 @@ final class GameExitMonitor {
         tracker = GameExitTracker(now: ProcessInfo.processInfo.systemUptime)
     }
 
+    deinit { stop() }
+
     func start(onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
+        // The run loop retains a repeating timer until it is invalidated.
+        stop()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             let snapshot = self.snapshotCache.read(now: ProcessInfo.processInfo.systemUptime,

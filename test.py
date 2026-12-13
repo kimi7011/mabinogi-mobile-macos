@@ -209,7 +209,7 @@ def test_network_script(built_app=None):
             # Redirect only the fixture copy. Never change HOME or register test Apps.
             user_root = root / "user"
             sudo = root / "sudo"
-            sudo.write_text('#!/bin/sh\nexec "$@"\n')
+            sudo.write_text('#!/bin/sh\n[ -z "$TEST_NO_SUDO" ] || exit 93\nexec "$@"\n')
             sudo.chmod(0o755)
             (root / "app-store-icon.png").write_bytes(icon_png(b"\x76\x89\xa1"))
             (root / "app-store-icon-updated.png").write_bytes(icon_png(b"\xa9\x42\x25"))
@@ -437,8 +437,13 @@ if os.environ.get("TEST_OPEN_FAIL"):
             info.write_bytes(plistlib.dumps(metadata))
             wrapper_run("install.command", success=False)
             assert not plist.exists() and installed.exists()
-            wrapper_run("uninstall.command")
+            wrapper_run("uninstall.command", TEST_NO_SUDO="1")
             assert installed.exists(), "unrelated App must be preserved"
+            link_dir = root / "alias"
+            link_dir.mkdir()
+            (link_dir / app_name).symlink_to(installed, target_is_directory=True)
+            result = wrapper_run("uninstall.command", args=("--app-dir", str(link_dir)), success=False, TEST_NO_SUDO="1")
+            assert "符號連結" in result.stderr and installed.exists()
             metadata["CFBundleIdentifier"] = "local.kimi.mabinogi-crossover-bridge"
             info.write_bytes(plistlib.dumps(metadata))
             original_info = info.read_bytes()

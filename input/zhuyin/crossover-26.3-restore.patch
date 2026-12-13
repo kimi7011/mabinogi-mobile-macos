@@ -1,0 +1,46 @@
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1494,0 +1495,29 @@
++/* A minimized window can have a one-pixel visible rect after Wine clamps
++ * its borders. Those offsets no longer invert the normal frame. Only use
++ * the saved placement if the actual Cocoa content and normal decorations
++ * confirm it exactly. Never compensate a user resize by a fixed amount. */
++static BOOL mabinogi_restore_frame(struct macdrv_win_data *data, const RECT *normal,
++                                   const RECT *converted, RECT visible)
++{
++    static const WCHAR path[] = u"C:\\Nexon\\Library\\MabinogiMobile_TW\\appdata\\MabinogiMobile.exe";
++    const WCHAR *image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++    WCHAR class_name[64] = {0};
++    UNICODE_STRING name = { .Buffer = class_name, .MaximumLength = sizeof(class_name) - sizeof(WCHAR) };
++    UINT style, ex_style, mask = 0, ex_mask = 0;
++
++    if (data->fullscreen || data->shaped || data->rects.visible.bottom - data->rects.visible.top != 1 ||
++        converted->left != normal->left || converted->right != normal->right ||
++        converted->top != normal->top || converted->bottom >= normal->bottom ||
++        !image || wcsicmp(image, path)) return FALSE;
++
++    style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
++    ex_style = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
++    if ((style & (WS_CHILD | WS_POPUP | WS_MAXIMIZE | WS_CAPTION)) != WS_CAPTION ||
++        !NtUserGetClassName(data->hwnd, FALSE, &name) || wcscmp(class_name, u"UnityWndClass") ||
++        !macdrv_GetWindowStyleMasks(data->hwnd, style, ex_style, &mask, &ex_mask)) return FALSE;
++
++    return NtUserAdjustWindowRect(&visible, style & mask, FALSE, ex_style & ex_mask,
++                                  NtUserGetDpiForWindow(data->hwnd)) && EqualRect(&visible, normal);
++}
++
++
+@@ -1501,2 +1530,3 @@
+     struct macdrv_win_data *data = get_win_data(hwnd);
++    RECT visible, converted;
+     CGRect frame;
+@@ -1528,4 +1558,7 @@
+     macdrv_get_cocoa_window_frame(data->cocoa_window, &frame);
+-    *rect = rect_from_cgrect(frame);
+-    *rect = window_rect_from_visible(&data->rects, *rect);
++    visible = rect_from_cgrect(frame);
++    converted = window_rect_from_visible(&data->rects, visible);
++    if (cmd != SW_RESTORE || thread_data->current_event->type != WINDOW_DID_UNMINIMIZE ||
++        !mabinogi_restore_frame(data, rect, &converted, visible))
++        *rect = converted;
+     TRACE("rect %s -> %s\n", wine_dbgstr_cgrect(frame), wine_dbgstr_rect(rect));

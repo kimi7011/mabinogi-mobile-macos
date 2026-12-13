@@ -3,6 +3,16 @@ import Foundation
 
 func testZhuyinRuntime() {
     let fm = FileManager.default
+    var before = stat()
+    before.st_dev = 14
+    var after = before
+    after.st_dev = 17
+    let originalID = ZhuyinRuntime.fileIdentity(before, volumeUUID: "A")
+    precondition(originalID == ZhuyinRuntime.fileIdentity(after, volumeUUID: "A"))
+    precondition(originalID != ZhuyinRuntime.fileIdentity(after, volumeUUID: "B"))
+    precondition(ZhuyinRuntime.fileIdentity(before, volumeUUID: nil) != ZhuyinRuntime.fileIdentity(after, volumeUUID: nil))
+    after.st_ino += 1
+    precondition(originalID != ZhuyinRuntime.fileIdentity(after, volumeUUID: "A"))
     for module in ZhuyinRuntime.Module.allCases {
         guard let payload = module.payload else { preconditionFailure("Missing \(module.path)") }
         precondition((try? AppRelease.sha256(of: payload)) == module.patchedHash)
@@ -87,6 +97,10 @@ func testZhuyinRuntime() {
         precondition(ZhuyinRuntime.installation(for: wine, useInput: false, in: cache)?.modules == [.dock, .video])
         _ = try ZhuyinRuntime.prepare(full)
         precondition(full.ready() && fm.contentsEqual(atPath: stockVideo.path, andPath: localVideo.path))
+        let kernel = root.appendingPathComponent("lib/wine/x86_64-windows/kernelbase.dll")
+        try Data("replacement".utf8).write(to: kernel, options: .atomic)
+        let changed = ZhuyinRuntime.installation(for: wine, in: cache)!
+        precondition(changed.target != full.target && !changed.ready())
         try damaged.write(to: localVideo, options: .atomic)
         precondition(ZhuyinRuntime.installation(for: wine, in: cache)?.modules == [.input, .dock])
     } catch { preconditionFailure("Wine IME fixture: \(error)") }
@@ -141,7 +155,26 @@ private func testGameExitSnapshotCache() {
     check(48, live: [], scan: empty, expect: empty, refreshed: true)
 }
 
+private func testGameExitMonitorTimers() {
+    let bottle = NexonBottle(directory: URL(fileURLWithPath: "/fixture/bottle"), programFiles: "Program Files")
+    var monitor: GameExitMonitor? = GameExitMonitor(bottle: bottle, wine: URL(fileURLWithPath: "/fixture/bin/wine"))
+    monitor!.start(onGame: {}, onFinish: {})
+    let first = monitor!.timer!
+    precondition(first.isValid)
+    monitor!.start(onGame: {}, onFinish: {})
+    let second = monitor!.timer!
+    precondition(!first.isValid && second.isValid)
+    monitor!.stop()
+    precondition(!second.isValid && monitor!.timer == nil)
+    monitor!.start(onGame: {}, onFinish: {})
+    let last = monitor!.timer!
+    precondition(last.isValid)
+    monitor = nil
+    precondition(!last.isValid)
+}
+
 func testGameExitTracker() {
+    testGameExitMonitorTimers()
     testGameExitSnapshotCache()
     testLegacyNexonInvocation()
     let game = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 1)
@@ -196,6 +229,24 @@ func testGameExitTracker() {
     expect(&relaunch, launcherOnly, at: 13, finished: false)
     expect(&relaunch, launcherOnly, at: 19, finished: true)
 
+    // A process missing from a scan can still be alive during a handoff.
+    var overlap = GameExitTracker(now: 0)
+    expect(&overlap, twoGames, at: 1, finished: false)
+    expect(&overlap, playingAgain, at: 2, finished: false, stillRunning: [game])
+    expect(&overlap, empty, at: 3, finished: false, stillRunning: [game])
+    expect(&overlap, empty, at: 9, finished: false)
+    expect(&overlap, empty, at: 15, finished: true)
+
+    // PID reuse must not make every exit scan revisit the entire history.
+    var cycling = GameExitTracker(now: 0)
+    for n in 1...256 {
+        let identity = WatchedProcess(pid: game.pid, startSeconds: UInt64(n), startMicroseconds: 0)
+        expect(&cycling, GameExitSnapshot(games: [identity], launchers: []), at: Double(n), finished: false)
+    }
+    var checked = [WatchedProcess]()
+    precondition(!cycling.finished(empty, now: 257, hasExited: { checked.append($0); return true }))
+    precondition(checked == [WatchedProcess(pid: game.pid, startSeconds: 256, startMicroseconds: 0)])
+
     var missing = GameExitTracker(now: 0)
     expect(&missing, playing, at: 1, finished: false)
     expect(&missing, launcherOnly, at: 2, finished: false)
@@ -213,7 +264,7 @@ private func testLegacyNexonInvocation() {
     let bottle = NexonBottle(directory: URL(fileURLWithPath: "/fixture/Bottle"), programFiles: "Program Files (x86)")
     let legacy = [bottle.windowsClient, bottle.windowsFrontEnd, ""]
     let compatible = [bottle.windowsClient] + Launcher.flags + ["--nxl=fixture", bottle.windowsFrontEnd, ""]
-    func buffer(for arguments: [String], environment: [String] = []) -> Data {
+    func buffer(for arguments: [String], environment: [String] = ["WINEPREFIX=/fixture/Bottle"]) -> Data {
         var count = Int32(arguments.count)
         var data = withUnsafeBytes(of: &count) { Data($0) }
         data.append(contentsOf: "/path/to/wine".utf8)
@@ -229,7 +280,10 @@ private func testLegacyNexonInvocation() {
     }
 
     precondition(matches(buffer(for: legacy)))
-    precondition(matches(buffer(for: legacy, environment: Launcher.flags)))
+    precondition(matches(buffer(for: legacy, environment: Launcher.flags + ["WINEPREFIX=/fixture/Bottle/"])))
+    precondition(!matches(buffer(for: legacy, environment: [])))
+    precondition(!matches(buffer(for: legacy, environment: ["WINEPREFIX=/fixture/Other"])))
+    precondition(!matches(buffer(for: legacy, environment: ["WINEPREFIX=Bottle"])))
     precondition(!matches(buffer(for: compatible)))
     let play = [bottle.windowsClient] + Launcher.flags + ["--nxl=" + Launcher.gameURL, bottle.windowsFrontEnd, ""]
     func startup(_ argv: [String]) -> NexonStartupMember? {
@@ -259,7 +313,7 @@ private func testLegacyNexonInvocation() {
     precondition(!matches(buffer(for: ["nexon_client.exe", bottle.windowsFrontEnd, ""])))
     precondition(!matches(buffer(for: [bottle.windowsClient, "front_end", ""])))
     precondition(!matches(buffer(for: [bottle.windowsClient, bottle.windowsFrontEnd])))
-    precondition(!matches(buffer(for: legacy).dropLast()))
+    precondition(!matches(buffer(for: legacy, environment: []).dropLast()))
     precondition(!matches(Data()))
 
     let files = FileManager.default

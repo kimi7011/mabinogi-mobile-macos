@@ -85,6 +85,8 @@ python3 test.py 'dist/瑪奇 Mobile 啟動.app'
 
 安裝 CrossOver 後，可執行 `bash input/test-focus.sh 'dist/瑪奇 Mobile 啟動.app'`。測試使用獨立的臨時容器和 Win32 測試視窗，驗證停用輸入框後 Enter 變成系統按鍵、切換視窗後恢復，以及修復程式在不切換視窗時的效果。這項測試不需登入遊戲，也無法涵蓋所有輸入法的選字行為。
 
+執行 `bash input/test-restore.sh 'dist/瑪奇 Mobile 啟動.app'` 可測試從 Dock 還原後的視窗尺寸。測試需要輔助使用權限，會在臨時容器中開啟測試視窗，比對連續還原、調整大小後再還原，以及其他程式的對照結果。
+
 [注音、Dock 與影片相容元件](../input/zhuyin/BUILDING.md) 使用 CodeWeavers 公開的 CrossOver 26.3.0 原始碼建置。
 
 若已安裝 CrossOver 和支援 libx264 的 FFmpeg，可執行 `bash media/test-video.sh 'dist/瑪奇 Mobile 啟動.app'`。測試使用臨時容器和五種尺寸的黑白條紋影片，檢查影格位置、DXGI 共享材質和 GStreamer 錯誤，不需登入遊戲。

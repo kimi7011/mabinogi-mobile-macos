@@ -83,6 +83,13 @@ enum ZhuyinRuntime {
         return root
     }
 
+    // macOS can assign a new st_dev after a reboot or remount. Keep the
+    // volume boundary without rebuilding an unchanged Wine tree each time.
+    static func fileIdentity(_ s: stat, volumeUUID: String?) -> String {
+        let volume = volumeUUID ?? String(s.st_dev)
+        return "\(volume):\(s.st_ino):\(s.st_size):\(s.st_mtimespec.tv_sec):\(s.st_mtimespec.tv_nsec)"
+    }
+
     static func installation(for wine: URL, useInput: Bool = true, in cache: URL = cache) -> Installation? {
         guard let root = supportedSource(for: wine) else { return nil }
         let modules = Module.allCases.filter { module in
@@ -95,8 +102,10 @@ enum ZhuyinRuntime {
         var identity = [root.path, build] + modules.map { $0.path + ":" + $0.patchedHash }
         for name in ["bin/wine", loader, "lib/wine/x86_64-windows/kernelbase.dll"] {
             var s = stat()
-            guard stat(root.appendingPathComponent(name).path, &s) == 0 else { return nil }
-            identity.append("\(s.st_dev):\(s.st_ino):\(s.st_size):\(s.st_mtimespec.tv_sec):\(s.st_mtimespec.tv_nsec)")
+            let file = root.appendingPathComponent(name)
+            guard stat(file.path, &s) == 0 else { return nil }
+            let uuid = try? file.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            identity.append(fileIdentity(s, volumeUUID: uuid))
         }
         let key = SHA256.hash(data: Data(identity.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
         return Installation(source: root, target: cache.appendingPathComponent(key, isDirectory: true), modules: modules)

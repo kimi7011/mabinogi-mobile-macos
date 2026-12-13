@@ -71,7 +71,13 @@ struct WineProcessArguments {
 
 enum NexonClientInvocation {
     static func isLegacy(_ bytes: UnsafeRawBufferPointer, bottle: NexonBottle) -> Bool {
-        WineProcessArguments(bytes)?.matches([bottle.windowsClient, bottle.windowsFrontEnd, ""]) == true
+        // Two bottles may share a launcher directory. Only offer to quit
+        // the one that actually belongs to the selected Wine prefix.
+        guard let args = WineProcessArguments(bytes),
+              args.matches([bottle.windowsClient, bottle.windowsFrontEnd, ""]),
+              let prefix = args.winePrefix, prefix.hasPrefix("/") else { return false }
+        return GameExitProcesses.canonical(URL(fileURLWithPath: prefix)).path ==
+               GameExitProcesses.canonical(bottle.directory).path
     }
 }
 
@@ -312,7 +318,7 @@ struct GameExitProcesses {
         return application
     }
 
-    private static func canonical(_ url: URL) -> URL {
+    fileprivate static func canonical(_ url: URL) -> URL {
         let absolute = url.standardizedFileURL
         if let path = absolute.path.withCString({ realpath($0, nil) }) {
             defer { free(path) }

@@ -41,7 +41,7 @@ cp "$project_dir/Support/ime/winemac.so" "$app/Contents/Resources/WineDock.so"
 cp "$project_dir/Support/ime/winegstreamer.so" "$app/Contents/Resources/WineGStreamer.so"
 cp "$project_dir/Support/ime/imm32.dll" "$app/Contents/Resources/WineIME.dll"
 cp "$project_dir/Support/ime/SHA256SUMS" "$app/Contents/Resources/WineIME-SHA256.txt"
-cp "$project_dir/input/zhuyin/"{wine-11-ime,crossover-26.3-ime,crossover-26.3-dock}.patch "$app/Contents/Resources/"
+cp "$project_dir/input/zhuyin/"{wine-11-ime,crossover-26.3-ime,crossover-26.3-dock,crossover-26.3-restore}.patch "$app/Contents/Resources/"
 cp "$project_dir/media/crossover-26.3-gstreamer.patch" "$app/Contents/Resources/"
 cp "$project_dir/Support/media/"{mfplat-native.dll,mfreadwrite-native.dll,Wine-LGPL.txt,SharedTextures-MIT.txt} \
     "$app/Contents/Resources/"

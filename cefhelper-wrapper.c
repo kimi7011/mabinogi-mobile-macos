@@ -41,19 +41,22 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR cmd, int show) 
     HANDLE nul = INVALID_HANDLE_VALUE;
     DWORD code = 1;
     DWORD creation = CREATE_NO_WINDOW;
+    DWORD length;
     int browser;
 
     (void)instance;
     (void)previous;
     (void)show;
 
-    if (!GetModuleFileNameA(NULL, self, MAX_PATH)) {
+    length = GetModuleFileNameA(NULL, self, MAX_PATH);
+    if (!length || length >= MAX_PATH) {
         return 1;
     }
     strncpy(dir, self, MAX_PATH - 1);
     dir[MAX_PATH - 1] = '\0';
     slash = strrchr(dir, '\\');
-    if (slash == NULL) {
+    /* A damaged installation must never spawn this wrapper as its own child. */
+    if (slash == NULL || _stricmp(slash + 1, REAL_NAME) == 0) {
         return 1;
     }
     *slash = '\0';

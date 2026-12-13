@@ -2,6 +2,8 @@
 
 使用 CodeWeavers 公開的 CrossOver 26.3.0 Wine 原始碼。注音修正處理輸入焦點、組字完成、取消與 Enter 按鍵。Dock 修正在 Nexon 主視窗縮小前收起程式圖示，由 macOS 保留可還原的視窗縮圖，並避免 `rpcss.exe` 取得獨立圖示。啟動器會從已安裝的 CrossOver 補齊本機副本需要的圓角遮罩。Wine 依 LGPL 2.1 或更新版本提供，完整授權見 `wine/COPYING.LIB`。[CrossOver 原始碼](https://www.codeweavers.com/crossover/source)
 
+還原視窗時，台服遊戲原本的外框尺寸若與 macOS 內容區和目前的視窗邊框吻合，會沿用這個尺寸，避免每次從 Dock 還原都少一截。這項修正隨 `winemac.so` 一起建置，只作用於台服主程式的 Unity 一般視窗。
+
 影片解碼器可能同時列出多種可用格式。影片修正讓 Wine 等格式確認後才讀取影格資訊，避免觸發 `gst_video_info_from_caps` 的檢查。只會在 CrossOver 26.3.0.39832 且原始元件校驗值相符時，替換啟動器本機副本裡的 `winegstreamer.so`。
 
 從專案根目錄執行 `bash input/zhuyin/build.sh` 會下載並核對原始碼、套用修正，然後將 `imm32.dll`、`winemac.so` 和 `winegstreamer.so` 放在 `Support/ime`。若已下載官方壓縮檔，可將 `CROSSOVER_SOURCE_ARCHIVE` 設成其完整路徑。

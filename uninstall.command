@@ -16,13 +16,22 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 app="$target_dir/瑪奇 Mobile 啟動.app"
+if [ -L "$app" ]; then echo '目標 App 是符號連結，已保留。' >&2; exit 1; fi
+if [ -e "$app" ]; then
+    app_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+    if [ "$app_id" != io.github.kimi7011.mabinogi-mobile-macos ]; then
+        echo '同名 App 不屬於此版本，已保留 App 和網路設定。'
+        exit 0
+    fi
+fi
 echo '移除本專案的開機設定；CrossOver 容器、帳號與遊戲安裝資料會保留。'
 network_script="$project_dir/network-settings.sh"
-if [ ! -f "$network_script" ] && [ ! -L "$app" ]; then network_script="$app/Contents/Resources/network-settings.sh"; fi
+if [ ! -f "$network_script" ]; then network_script="$app/Contents/Resources/network-settings.sh"; fi
 if ! $keep_network; then
-    if [ ! -f "$network_script" ]; then echo '找不到網路設定腳本，請用 --keep-network 只移除 App。' >&2; exit 1; fi
+    if [ ! -f "$network_script" ] || [ -L "$network_script" ]; then echo '找不到網路設定腳本，請用 --keep-network 只移除 App。' >&2; exit 1; fi
     /usr/bin/sudo /bin/bash "$network_script" remove
 fi
+# Recheck after the system authorization prompt in case the target changed.
 if [ -L "$app" ]; then echo '目標 App 是符號連結，已保留。' >&2; exit 1; fi
 if [ -d "$app" ]; then
     app_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
