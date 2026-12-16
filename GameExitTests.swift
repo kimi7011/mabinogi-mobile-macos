@@ -155,6 +155,103 @@ private func testGameExitSnapshotCache() {
     check(48, live: [], scan: empty, expect: empty, refreshed: true)
 }
 
+private func testGameBackgroundLoad() {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let locks = GameSchedulingLocks(directory: folder)
+    let game = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 1)
+    let reused = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 2)
+    var now: UInt64 = 0, cpu: UInt64 = 0
+    var priority: Int32 = 31
+    var changes: [Bool] = []
+    var fail = false
+    var policy: GameBackgroundLoad? = GameBackgroundLoad(interval: 150, locks: locks, read: { _ in
+        .init(time: now, cpu: cpu, priority: priority)
+    }, apply: { _, lower in
+        changes.append(lower)
+        return !fail
+    })
+    func advance(_ dt: UInt64, _ ticks: UInt64, _ target: WatchedProcess = game) {
+        now += dt
+        cpu += ticks
+        policy!.observe(target)
+    }
+    advance(0, 0)
+    advance(150, 224) // below 150%
+    advance(300, 750) // stale interval
+    advance(100, 250)
+    policy!.activated(game.pid)
+    advance(50, 125)
+    advance(149, 320)
+    precondition(changes.isEmpty)
+    advance(1, 2)
+    policy!.activated(202)
+    advance(150, 50)
+    precondition(changes == [true])
+    fail = true
+    policy!.activated(game.pid)
+    fail = false
+    advance(1, 2) // quick return to the background retries a failed restore
+    precondition(changes == [true, false, false])
+    policy!.update(nil)
+    precondition(changes == [true, false, false])
+    changes = []
+    advance(0, 0)
+    advance(150, 300)
+    let busy = open(locks.path(game, "interactive"), O_RDONLY | O_CREAT | O_SHLOCK | O_NONBLOCK, 0o600)
+    precondition(busy >= 0 && locks.interactive(game) && !locks.interactive(reused))
+    func probe() -> Int32 { open(locks.path(game, "reduced"), O_RDONLY | O_SHLOCK | O_NONBLOCK) }
+    precondition(probe() < 0 && errno == EWOULDBLOCK)
+    fail = true
+    advance(1, 2)
+    precondition(probe() < 0 && errno == EWOULDBLOCK)
+    fail = false
+    advance(1, 2)
+    let ready = probe()
+    precondition(ready >= 0)
+    advance(150, 400)
+    advance(150, 400)
+    precondition(changes == [true, false, false])
+    close(busy)
+    advance(1, 2)
+    advance(150, 400)
+    precondition(changes.count == 3) // the client's second lock is still held
+    close(ready)
+    policy!.reset()
+    advance(1, 2)
+    advance(149, 400)
+    precondition(changes.count == 3)
+    advance(1, 2)
+    policy!.reset()
+    precondition(changes.suffix(2) == [true, false])
+    changes = []
+    priority = 4
+    advance(150, 500)
+    advance(150, 500)
+    policy!.reset()
+    precondition(changes.isEmpty) // leave existing background policies alone
+    priority = 31
+    advance(0, 0)
+    advance(150, 225)
+    advance(150, 500, reused)
+    precondition(changes == [true]) // do not restore a reused PID
+    advance(150, 225, reused)
+    policy!.update(GameExitSnapshot(games: [game, reused], launchers: []))
+    precondition(changes == [true, true, false])
+    changes = []
+    fail = true
+    advance(0, 0)
+    advance(150, 400)
+    policy!.reset()
+    precondition(changes == [true])
+    fail = false
+    advance(0, 0)
+    advance(150, 400)
+    policy = nil
+    precondition(changes == [true, true, false])
+}
+
 private func testGameExitMonitorTimers() {
     let bottle = NexonBottle(directory: URL(fileURLWithPath: "/fixture/bottle"), programFiles: "Program Files")
     var monitor: GameExitMonitor? = GameExitMonitor(bottle: bottle, wine: URL(fileURLWithPath: "/fixture/bin/wine"))
@@ -174,6 +271,7 @@ private func testGameExitMonitorTimers() {
 }
 
 func testGameExitTracker() {
+    testGameBackgroundLoad()
     testGameExitMonitorTimers()
     testGameExitSnapshotCache()
     testLegacyNexonInvocation()

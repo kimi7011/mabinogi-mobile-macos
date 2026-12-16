@@ -1297,6 +1297,10 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         bottlePickerButton?.isEnabled = sender.indexOfSelectedItem > 0
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        gameExitMonitor?.stop()
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(openURL(_:reply:)),
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
@@ -1817,7 +1821,8 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                     startupRecovery = recovery
                     recovery.start()
                 }
-                monitor.start(onGame: { [weak self] in
+                monitor.start(reduceBackgroundLoad: UserDefaults.standard.bool(forKey: "ReduceBackgroundGameLoad"),
+                              onGame: { [weak self] in
                     self?.cancelStartupRecovery()
                     if ZhuyinRuntime.supportedSource(for: wine) != nil {
                         Launcher.startFocusRecovery(wine: launchWine, bottle: bottle)

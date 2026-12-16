@@ -66,7 +66,13 @@ open -n "/Applications/瑪奇 Mobile 啟動.app" --args --choose-bottle
 open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-zhuyin
 # 這次暫停 Enter 焦點修正
 open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-focus-recovery
+# 這次開啟背景節能
+open -n "/Applications/瑪奇 Mobile 啟動.app" --args -ReduceBackgroundGameLoad YES
 ```
+
+背景節能預設關閉。只有一個遊戲程序時，切到其他 App 後，若遊戲在 15 秒內平均使用至少 150% CPU，啟動器會降低遊戲的排程優先權。切回遊戲就會恢復。背景畫面可能比較不流暢，讀取檔案和新連線也可能變慢。下次正常開啟就會沿用預設設定。
+
+支援協調排程的工具可在操作同一個遊戲時暫停背景節能。工具結束後會重新計算 15 秒的 CPU 用量。
 
 啟動器會透過開機項目設定全機的 TCP 收送緩衝區。執行 `sysctl -n net.inet.tcp.sendspace net.inet.tcp.recvspace` 可以確認數值，預設各為 `1300000`。
 

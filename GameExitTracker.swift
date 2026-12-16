@@ -95,6 +95,7 @@ final class GameExitMonitor {
     private(set) var timer: Timer?
     private var focusRecovery = GameFocusRecovery()
     private var snapshotCache = GameExitSnapshotCache()
+    private var backgroundLoad: GameBackgroundLoad?
 
     init(bottle: NexonBottle, wine: URL, alternateWine: URL? = nil) {
         processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: alternateWine)
@@ -103,9 +104,10 @@ final class GameExitMonitor {
 
     deinit { stop() }
 
-    func start(onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
+    func start(reduceBackgroundLoad: Bool = false, onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
         // The run loop retains a repeating timer until it is invalidated.
         stop()
+        if reduceBackgroundLoad { backgroundLoad = GameBackgroundLoad() }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             let snapshot = self.snapshotCache.read(now: ProcessInfo.processInfo.systemUptime,
@@ -115,6 +117,7 @@ final class GameExitMonitor {
                                                    },
                                                    refresh: self.processes.snapshot)
             if self.focusRecovery.shouldStart(for: snapshot) { onGame() }
+            self.backgroundLoad?.update(snapshot)
             if self.tracker.finished(snapshot, now: ProcessInfo.processInfo.systemUptime, hasExited: self.processes.hasExited) {
                 self.stop()
                 onFinish()
@@ -128,5 +131,6 @@ final class GameExitMonitor {
     func stop() {
         timer?.invalidate()
         timer = nil
+        backgroundLoad = nil
     }
 }
