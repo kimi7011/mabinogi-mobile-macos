@@ -40,8 +40,23 @@
 | 登入後沒反應 | 切回 Nexon 視窗，確認是否還要驗證帳號或允許開啟登入連結。 |
 | 遊戲更新卡住 | 關閉遊戲與 Nexon，從原容器開啟 Nexon Launcher 完成更新。 |
 | 啟動器更新失敗 | [下載最新 DMG](https://github.com/kimi7011/mabinogi-mobile-macos/releases/latest)，把 App 拖到「應用程式」取代舊版。 |
+| 舊版提示無法複製 `kernelbase.dll` 到 `x86_64-windows` | 更新啟動器至 v0.1.39 或更新版本，完整退出遊戲和 Nexon 後再從啟動器開啟。無須更改 CrossOver.app 的權限。 |
 | 其他玩家只剩名字或很慢才出現 | 確認遊戲裡的「其他玩家顯示」沒有調到最低，再從啟動器重開遊戲。 |
 | 商城白畫面、技能影片歪斜或宣傳影片空白 | 確認圖形設為 **DXMT**，用最新版啟動器[完整重開一次](#按了啟動後沒有視窗)。 |
+
+## 掛機、記憶體和發熱
+
+掛機時可先把遊戲縮到 Dock。單純切到其他 App，遊戲視窗仍可能持續顯示。若「活動監視器 → 記憶體」的壓力持續偏高，請正常退出遊戲。縮小視窗未必會釋放先前累積的用量。
+
+遊戲主視窗顯示在螢幕上時，啟動器約每分鐘在本機讀取一次 WindowServer 的 `top MEM`。若用量達 4 GiB，最近約 5 分鐘增加至少 1 GiB，且中段前後各增加至少 128 MiB，這次遊戲會提醒一次。視窗離開螢幕、程序更換或取樣中斷會重新計算。這是整個桌面的數值，其他 App 也會影響結果。提醒不會自動縮小視窗或退出遊戲，也不會儲存、上傳讀值。
+
+若想降低遊戲顯示時的負載，可以選擇限制為 30 FPS，動作可能較不流暢。先正常退出遊戲，等下載完成後結束 Nexon Launcher，再執行下方指令。設定只針對該次 Nexon 啟動的台服瑪奇，沿用已在執行的 Nexon 時，會沿用它啟動時的設定。要回到原本的幀率，請退出兩者後照平常方式開啟。
+
+```sh
+open -n "/Applications/瑪奇 Mobile 啟動.app" --args -LimitGameTo30FPS YES
+```
+
+此選項預設關閉，需要支援 `d3d11.preferredMaxFrameRate` 的 DXMT。若已在環境或容器自訂 `DXMT_CONFIG`、`DXMT_CONFIG_FILE`，或遊戲目錄有 `dxmt.conf`，會保留原設定。實際幀率視場景和顯示器而定。若這次不需要 WindowServer 提醒，可在啟動時加入 `--args -DisableWindowServerWarning YES`。
 
 ## 回報問題
 
@@ -70,13 +85,15 @@ open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-focus-recovery
 open -n "/Applications/瑪奇 Mobile 啟動.app" --args -ReduceBackgroundGameLoad YES
 ```
 
-背景節能預設關閉。只有一個遊戲程序時，切到其他 App 後，若遊戲在 15 秒內平均使用至少 150% CPU，啟動器會降低遊戲的排程優先權。切回遊戲就會恢復。背景畫面可能比較不流暢，讀取檔案和新連線也可能變慢。下次正常開啟就會沿用預設設定。
+背景節能預設關閉。只有一個遊戲程序時，切到其他 App 後，若遊戲在 15 秒內平均使用至少 150% CPU，啟動器會降低遊戲的排程優先權。切回遊戲就會恢復。若縮到 Dock 後 macOS 仍把遊戲視為前景，只有在啟動器已具輔助使用權限，且能確認主視窗已最小化時才會降載。啟動器不會為此要求授權。背景畫面可能比較不流暢，讀取檔案和新連線也可能變慢。下次正常開啟就會沿用預設設定。
 
 支援協調排程的工具可在操作同一個遊戲時暫停背景節能。工具結束後會重新計算 15 秒的 CPU 用量。
 
 啟動器會透過開機項目設定全機的 TCP 收送緩衝區。執行 `sysctl -n net.inet.tcp.sendspace net.inet.tcp.recvspace` 可以確認數值，預設各為 `1300000`。
 
-DXMT 會套用到整個容器。影片元件在容器的 `windows/system32`，首次備份為 `*.mabinogi-original.dll`。角色顯示修正會在容器及相容的 CrossOver Wine 目錄保留 `kernelbase.mabinogi-original.dll`。啟動器也會調整遊戲的 `boot.config` 和網頁相容元件。
+DXMT 會套用到整個容器。影片元件在容器的 `windows/system32`，首次備份為 `*.mabinogi-original.dll`。啟動器也會調整遊戲的 `boot.config` 和網頁相容元件。
+
+其他玩家顯示修正只會寫入所選容器及啟動器專用的 Wine 副本。容器的 `windows/system32` 首次套用時會保留 `kernelbase.mabinogi-original.dll`。啟動器從 CrossOver.app 讀取相容的 Wine 元件，在 `~/Library/Caches/io.github.kimi7011.mabinogi-mobile-macos/wine-ime/` 建立副本，檢查 `kernelbase.dll` 後才啟用。副本損壞時會重新建立。舊版曾在 CrossOver.app 內留下的檔案會維持原樣。
 
 </details>
 

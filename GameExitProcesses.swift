@@ -53,6 +53,10 @@ struct WineProcessArguments {
         bytes[arguments[0]].elementsEqual(executable.utf8)
     }
 
+    var runsTaiwanGame: Bool {
+        runs(#"C:\Nexon\Library\MabinogiMobile_TW\appdata\MabinogiMobile.exe"#) || runs("MabinogiMobile.exe")
+    }
+
     var winePrefix: String? {
         let key = "WINEPREFIX=".utf8
         var cursor = environmentStart
@@ -275,8 +279,18 @@ struct GameExitProcesses {
                     if hasExited(identity) { continue }
                     return nil
                 }
-                guard Self.isWithin(workingDirectory, bottleDirectory),
-                      !requireLauncherApplication || launcherApplication(pid: pid) != nil else { continue }
+                guard Self.isWithin(workingDirectory, bottleDirectory) else { continue }
+                if requireLauncherApplication {
+                    guard launcherApplication(pid: pid) != nil else { continue }
+                } else {
+                    // Nexon's updater opens this file too. proc_pidpath may return
+                    // any hard link to the shared Wine loader, even for a game.
+                    guard let isGame = withArguments(of: identity, { WineProcessArguments($0)?.runsTaiwanGame }) else {
+                        if hasExited(identity) { continue }
+                        return nil
+                    }
+                    guard isGame else { continue }
+                }
                 found.insert(identity)
             }
         }

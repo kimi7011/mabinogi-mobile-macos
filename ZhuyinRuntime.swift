@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Prepare the Taiwan launch's private Wine copy with supported input, Dock and video modules.
+/// Prepare the Taiwan launch's private Wine copy. CrossOver.app is read-only input.
 enum ZhuyinRuntime {
     static let build = "26.3.0.39832"
     enum Module: CaseIterable {
@@ -39,6 +39,7 @@ enum ZhuyinRuntime {
         return (try? String(contentsOf: file, encoding: .utf8)) ?? ""
     }()
     private static let loader = "lib/wine/x86_64-unix/wine"
+    private static let kernel = "lib/wine/x86_64-windows/kernelbase.dll"
     private static let files = FileManager.default
 
     static var cache: URL {
@@ -51,6 +52,10 @@ enum ZhuyinRuntime {
         return lstat(file.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
 
+    private static func containedFile(_ file: URL, in root: URL) -> Bool {
+        regular(file) && file.resolvingSymlinksInPath().pathComponents.starts(with: root.resolvingSymlinksInPath().pathComponents)
+    }
+
     private static func failure(_ message: String) -> NSError {
         NSError(domain: "Mabinogi.WineIME", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
@@ -59,28 +64,40 @@ enum ZhuyinRuntime {
         let source: URL
         let target: URL
         let modules: [Module]
+        let kernelHash: String
         var wine: URL { target.appendingPathComponent("bin/wine") }
 
-        func ready() -> Bool {
+        func ready() -> Bool { ready(at: target) }
+
+        fileprivate func ready(at root: URL) -> Bool {
+            let wine = root.appendingPathComponent("bin/wine")
+            let builtin = root.appendingPathComponent(kernel)
             var dir = stat()
-            return lstat(target.path, &dir) == 0 && dir.st_mode & S_IFMT == S_IFDIR &&
+            return lstat(root.path, &dir) == 0 && dir.st_mode & S_IFMT == S_IFDIR &&
+                containedFile(builtin, in: root) && (try? AppRelease.sha256(of: builtin)) == kernelHash &&
                 modules.allSatisfy { module in
-                    let file = target.appendingPathComponent(module.path)
-                    return regular(file) && (try? AppRelease.sha256(of: file)) == module.patchedHash
+                    let file = root.appendingPathComponent(module.path)
+                    return containedFile(file, in: root) && (try? AppRelease.sha256(of: file)) == module.patchedHash
                 } &&
+                containedFile(wine, in: root) && containedFile(root.appendingPathComponent(loader), in: root) &&
                 files.isExecutableFile(atPath: wine.path) &&
                 files.contentsEqual(atPath: wine.path, andPath: source.appendingPathComponent("bin/wine").path) &&
-                files.contentsEqual(atPath: target.appendingPathComponent(loader).path,
+                files.contentsEqual(atPath: root.appendingPathComponent(loader).path,
                                     andPath: source.appendingPathComponent(loader).path)
         }
     }
 
-    static func supportedSource(for wine: URL) -> URL? {
+    private static func crossOverSource(for wine: URL) -> (root: URL, version: String)? {
         let root = wine.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath()
         let info = root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
         guard let plist = NSDictionary(contentsOf: info), plist["CFBundleIdentifier"] as? String == Launcher.crossOverID,
-              plist["CFBundleVersion"] as? String == build else { return nil }
-        return root
+              let version = plist["CFBundleVersion"] as? String, !version.isEmpty else { return nil }
+        return (root, version)
+    }
+
+    static func supportedSource(for wine: URL) -> URL? {
+        guard let source = crossOverSource(for: wine), source.version == build else { return nil }
+        return source.root
     }
 
     // macOS can assign a new st_dev after a reboot or remount. Keep the
@@ -91,16 +108,23 @@ enum ZhuyinRuntime {
     }
 
     static func installation(for wine: URL, useInput: Bool = true, in cache: URL = cache) -> Installation? {
-        guard let root = supportedSource(for: wine) else { return nil }
+        guard let (root, version) = crossOverSource(for: wine) else { return nil }
         let modules = Module.allCases.filter { module in
-            (module != .input || useInput) &&
+            version == build && (module != .input || useInput) &&
                 (try? AppRelease.sha256(of: root.appendingPathComponent(module.path))) == module.originalHash
         }
-        guard !modules.isEmpty else { return nil }
-        // Replacing or updating CrossOver at the same path must invalidate a
-        // previous copy, including the launcher's existing kernelbase update.
-        var identity = [root.path, build] + modules.map { $0.path + ":" + $0.patchedHash }
-        for name in ["bin/wine", loader, "lib/wine/x86_64-windows/kernelbase.dll"] {
+        // The player-display fix has its own compatibility check. It must work
+        // even without the optional IME, Dock and video payloads.
+        let builtin = root.appendingPathComponent(kernel)
+        guard containedFile(builtin, in: root), let image = try? Data(contentsOf: builtin) else { return nil }
+        let alreadyFixed = BottleProcessMemory.isPatched(image)
+        let fixed = alreadyFixed ? nil : BottleProcessMemory.patchedImage(image)
+        guard !modules.isEmpty || fixed != nil || alreadyFixed else { return nil }
+        let kernelHash = SHA256.hash(data: fixed ?? image).map { String(format: "%02x", $0) }.joined()
+        // Key by the expected private bytes too. Never reuse an older cache
+        // that predated private kernelbase preparation or another repair.
+        var identity = [root.path, version, kernel + ":" + kernelHash] + modules.map { $0.path + ":" + $0.patchedHash }
+        for name in ["bin/wine", loader, kernel] {
             var s = stat()
             let file = root.appendingPathComponent(name)
             guard stat(file.path, &s) == 0 else { return nil }
@@ -108,7 +132,8 @@ enum ZhuyinRuntime {
             identity.append(fileIdentity(s, volumeUUID: uuid))
         }
         let key = SHA256.hash(data: Data(identity.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
-        return Installation(source: root, target: cache.appendingPathComponent(key, isDirectory: true), modules: modules)
+        return Installation(source: root, target: cache.appendingPathComponent(key, isDirectory: true),
+                            modules: modules, kernelHash: kernelHash)
     }
 
     static func prepare(_ install: Installation) throws -> URL {
@@ -132,19 +157,33 @@ enum ZhuyinRuntime {
                 copyfile(install.source.path, stage.path, nil, flags) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
+        // The clone may inherit a read-only directory. Only grant the owner
+        // write access inside this unpublished tree, never in CrossOver.app.
+        func replace(_ file: URL, with data: Data) throws {
+            guard containedFile(file, in: stage) else { throw failure("Wine 副本中的元件路徑異常。") }
+            let dir = file.deletingLastPathComponent()
+            let mode = (try files.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0o755
+            try files.setAttributes([.posixPermissions: mode | 0o700], ofItemAtPath: dir.path)
+            try data.write(to: file, options: .atomic)
+        }
+        let builtin = stage.appendingPathComponent(kernel)
+        guard containedFile(builtin, in: stage) else { throw failure("Wine 副本缺少 kernelbase.dll。") }
+        if try AppRelease.sha256(of: builtin) != install.kernelHash {
+            guard let fixed = BottleProcessMemory.patchedImage(try Data(contentsOf: builtin)) else {
+                throw failure("CrossOver 的 kernelbase.dll 已改變。")
+            }
+            try replace(builtin, with: fixed)
+        }
         for module in install.modules {
             guard let payload = module.payload, regular(payload), try AppRelease.sha256(of: payload) == module.patchedHash else {
                 throw failure("啟動器內的台服相容元件不完整。")
             }
             let output = stage.appendingPathComponent(module.path)
-            guard regular(output), output.resolvingSymlinksInPath().pathComponents.starts(with: stage.resolvingSymlinksInPath().pathComponents),
+            guard containedFile(output, in: stage),
                   try AppRelease.sha256(of: output) == module.originalHash else { throw failure("CrossOver 的元件已改變。") }
-            let dir = output.deletingLastPathComponent()
-            let mode = (try files.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0o755
-            try files.setAttributes([.posixPermissions: mode | 0o700], ofItemAtPath: dir.path)
-            try Data(contentsOf: payload).write(to: output, options: .atomic)
+            try replace(output, with: Data(contentsOf: payload))
         }
-        guard Installation(source: install.source, target: stage, modules: install.modules).ready() else { throw failure("無法核對本機的 Wine 副本。") }
+        guard install.ready(at: stage) else { throw failure("無法核對本機的 Wine 副本。") }
         if files.fileExists(atPath: install.target.path) {
             guard renameatx_np(AT_FDCWD, stage.path, AT_FDCWD, install.target.path, UInt32(RENAME_SWAP)) == 0 else {
                 throw POSIXError(.init(rawValue: errno) ?? .EIO)

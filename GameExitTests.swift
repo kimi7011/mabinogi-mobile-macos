@@ -1,7 +1,57 @@
+import CoreGraphics
 import Darwin
 import Foundation
 
-func testZhuyinRuntime() {
+// Reproduce issue #8 without an installed CrossOver, a writable source or
+// any of the optional, build-specific modules.
+private func testPrivateKernelBase(wine: URL, cache: URL, original: Data, patched: Data) throws {
+    let fm = FileManager.default
+    let relative = "lib/wine/x86_64-windows/kernelbase.dll"
+    let source = wine.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(relative)
+    let directory = source.deletingLastPathComponent()
+    let backup = directory.appendingPathComponent(BottleProcessMemory.backupName)
+    let fixture = try Data(contentsOf: source)
+    defer {
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        try? fixture.write(to: source, options: .atomic)
+    }
+    try original.write(to: source, options: .atomic)
+    try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: source.path)
+    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+    let install = ZhuyinRuntime.installation(for: wine, useInput: false, in: cache)!
+    let copy = install.target.appendingPathComponent(relative)
+    precondition(install.modules.isEmpty && !install.ready())
+    let launched = try ZhuyinRuntime.prepare(install)
+    precondition(launched == install.wine && launched != wine && install.ready())
+    precondition((try? Data(contentsOf: copy)) == patched)
+    // Keep the patch signature intact while corrupting a different byte.
+    var corrupt = patched
+    corrupt[0] ^= 1
+    precondition(BottleProcessMemory.isPatched(corrupt))
+    try corrupt.write(to: copy, options: .atomic)
+    precondition(!install.ready())
+    _ = try ZhuyinRuntime.prepare(install)
+    precondition(install.ready() && (try? Data(contentsOf: copy)) == patched)
+    try fm.removeItem(at: copy)
+    try fm.createSymbolicLink(at: copy, withDestinationURL: source)
+    precondition(!install.ready())
+    _ = try ZhuyinRuntime.prepare(install)
+    precondition(install.ready() && (try? Data(contentsOf: source)) == original)
+    precondition(!fm.fileExists(atPath: backup.path))
+    let mode = try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as! NSNumber
+    precondition(mode.intValue == 0o555)
+
+    // Older launchers may already have fixed the shared DLL.
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+    try patched.write(to: source, options: .atomic)
+    let legacy = ZhuyinRuntime.installation(for: wine, in: cache)!
+    precondition(legacy.target != install.target)
+    _ = try ZhuyinRuntime.prepare(legacy)
+    precondition(legacy.ready() && (try? Data(contentsOf: legacy.target.appendingPathComponent(relative))) == patched)
+    precondition((try? Data(contentsOf: source)) == patched && !fm.fileExists(atPath: backup.path))
+}
+
+func testZhuyinRuntime(kernelBase: Data, patchedKernelBase: Data) {
     let fm = FileManager.default
     var before = stat()
     before.st_dev = 14
@@ -39,6 +89,7 @@ func testZhuyinRuntime() {
         }
         try version(ZhuyinRuntime.build)
         precondition(ZhuyinRuntime.installation(for: wine, in: cache) == nil)
+        try testPrivateKernelBase(wine: wine, cache: cache, original: kernelBase, patched: patchedKernelBase)
         // Exercise the real supported DLL when CrossOver is installed, using
         // only temporary files. No Wine or game process is started here.
         guard let installed = Launcher.wineURL(),
@@ -155,6 +206,23 @@ private func testGameExitSnapshotCache() {
     check(48, live: [], scan: empty, expect: empty, refreshed: true)
 }
 
+private func testGameWindowState() {
+    func window(_ id: CGWindowID, pid: pid_t = 101, layer: Int = 0, width: Int = 1320) -> [String: Any] {
+        [kCGWindowNumber as String: NSNumber(value: id), kCGWindowLayer as String: NSNumber(value: layer),
+         kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowBounds as String: ["Width": width, "Height": 774]]
+    }
+    let other = [window(2, pid: 202), window(3, layer: 3), window(4, width: 150)]
+    precondition(GameWindowState.mainWindow(101, in: other) == nil)
+    var game = window(1)
+    let hidden = GameWindowState.mainWindow(101, in: other + [game])
+    precondition(hidden?.id == 1 && hidden?.onScreen == false)
+    game[kCGWindowIsOnscreen as String] = true
+    precondition(GameWindowState.mainWindow(101, in: [game])?.onScreen == true)
+    precondition(GameWindowState.mainWindow(101, in: [game, window(5)]) == nil)
+    game.removeValue(forKey: kCGWindowBounds as String)
+    precondition(GameWindowState.mainWindow(101, in: [game]) == nil)
+}
+
 private func testGameBackgroundLoad() {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -250,6 +318,44 @@ private func testGameBackgroundLoad() {
     advance(150, 400)
     policy = nil
     precondition(changes == [true, true, false])
+
+    // macOS can leave the game active throughout a minimize/restore cycle.
+    changes = []
+    var checks = 0
+    let dock = GameBackgroundLoad(interval: 15, locks: locks, read: { _ in
+        .init(time: now, cpu: now * 2, priority: 31)
+    }, apply: { _, lower in changes.append(lower); return true })
+    func tick(_ time: UInt64, minimized: Bool, front: Bool? = true, target: WatchedProcess = game) {
+        now = time
+        dock.update(GameExitSnapshot(games: [target], launchers: []), now: Double(time),
+                    foreground: { _ in front }, minimized: { pid in
+            precondition(pid == target.pid)
+            checks += 1
+            return minimized
+        })
+    }
+    tick(0, minimized: false)
+    tick(1, minimized: false)
+    tick(4, minimized: false)
+    precondition(checks == 1 && changes.isEmpty)
+    tick(5, minimized: true)
+    tick(19, minimized: true)
+    precondition(changes.isEmpty)
+    tick(20, minimized: true)
+    precondition(changes == [true])
+    tick(21, minimized: false) // no activation event
+    precondition(changes == [true, false])
+    tick(22, minimized: true, target: reused) // no cache across process lifetimes
+    tick(37, minimized: true, target: reused)
+    precondition(changes == [true, false, true])
+    tick(38, minimized: true, front: nil, target: reused)
+    precondition(changes.last == false)
+    let previousChecks = checks
+    tick(39, minimized: false, front: false)
+    tick(54, minimized: false, front: false)
+    precondition(checks == previousChecks && changes.last == true)
+    dock.activated(game.pid)
+    precondition(changes.last == false)
 }
 
 private func testGameExitMonitorTimers() {
@@ -270,7 +376,34 @@ private func testGameExitMonitorTimers() {
     precondition(!last.isValid)
 }
 
+func testWindowServerTrend() {
+    typealias Reading = WindowServerTrend.Reading
+    precondition(Reading.parse("PID MEM COMMAND\n2 500K distnoted\n633 768M WindowServer\n") == Reading(pid: 633, mib: 768))
+    precondition(Reading.parse("22 4.25G WindowServer") == Reading(pid: 22, mib: 4352))
+    for text in ["", "22 ??? WindowServer", "22 4G Another", "22 nanG WindowServer", "22 4G WindowServer\n33 5G WindowServer"] {
+        precondition(Reading.parse(text) == nil)
+    }
+    func detects(_ values: [Double], restart: Bool = false, gap: Bool = false, missing: Bool = false) -> Bool {
+        var trend = WindowServerTrend()
+        var warned = false
+        for (i, mib) in values.enumerated() {
+            let reading = Reading(pid: restart && i >= 3 ? 45 : 44, mib: mib)
+            warned = trend.add(missing && i == 3 ? nil : reading, at: Double(i * 60 + (gap && i >= 3 ? 60 : 0)))
+        }
+        return warned
+    }
+    let rising: [Double] = [3100, 3250, 3600, 3800, 3980, 4264]
+    precondition(detects(rising))
+    precondition(!detects(rising, restart: true) && !detects(rising, gap: true) && !detects(rising, missing: true))
+    precondition(!detects([1800, 2000, 2200, 2600, 2800, 3200]))
+    precondition(!detects([3000, 4500, 4500, 4500, 4500, 4500]))
+    precondition(!detects(Array(repeating: 72704, count: 60)))
+    precondition(detects([65, 66, 66, 67, 68, 69].map { Double($0) * 1024 }))
+}
+
 func testGameExitTracker() {
+    testWindowServerTrend()
+    testGameWindowState()
     testGameBackgroundLoad()
     testGameExitMonitorTimers()
     testGameExitSnapshotCache()
@@ -391,6 +524,12 @@ private func testLegacyNexonInvocation() {
         }
     }
     precondition(startup(play) == .play && startup(legacy) == .busy)
+    let gamePath = #"C:\Nexon\Library\MabinogiMobile_TW\appdata\MabinogiMobile.exe"#
+    for first in [gamePath, "MabinogiMobile.exe", "nexon_runtime.exe", "nexon_updater.exe", bottle.windowsClient] {
+        buffer(for: [first, gamePath, ""]).withUnsafeBytes {
+            precondition(WineProcessArguments($0)?.runsTaiwanGame == (first == gamePath || first == "MabinogiMobile.exe"))
+        }
+    }
     for other in ["nxl://login/fixture", "nxl://play/59826?ticket=fixture", "nxl://play/other"] {
         precondition(startup([bottle.windowsClient] + Launcher.flags + ["--nxl=" + other, bottle.windowsFrontEnd, ""]) == .busy)
     }

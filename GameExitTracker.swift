@@ -96,6 +96,7 @@ final class GameExitMonitor {
     private var focusRecovery = GameFocusRecovery()
     private var snapshotCache = GameExitSnapshotCache()
     private var backgroundLoad: GameBackgroundLoad?
+    private var displayGuard: GameDisplayGuard?
 
     init(bottle: NexonBottle, wine: URL, alternateWine: URL? = nil) {
         processes = GameExitProcesses(bottle: bottle, wine: wine, alternateWine: alternateWine)
@@ -108,6 +109,7 @@ final class GameExitMonitor {
         // The run loop retains a repeating timer until it is invalidated.
         stop()
         if reduceBackgroundLoad { backgroundLoad = GameBackgroundLoad() }
+        if !UserDefaults.standard.bool(forKey: "DisableWindowServerWarning") { displayGuard = GameDisplayGuard() }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             let snapshot = self.snapshotCache.read(now: ProcessInfo.processInfo.systemUptime,
@@ -118,6 +120,7 @@ final class GameExitMonitor {
                                                    refresh: self.processes.snapshot)
             if self.focusRecovery.shouldStart(for: snapshot) { onGame() }
             self.backgroundLoad?.update(snapshot)
+            self.displayGuard?.update(snapshot)
             if self.tracker.finished(snapshot, now: ProcessInfo.processInfo.systemUptime, hasExited: self.processes.hasExited) {
                 self.stop()
                 onFinish()
@@ -132,5 +135,6 @@ final class GameExitMonitor {
         timer?.invalidate()
         timer = nil
         backgroundLoad = nil
+        displayGuard = nil
     }
 }

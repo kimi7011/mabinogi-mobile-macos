@@ -550,6 +550,17 @@ enum BottleGraphics {
     static func applyDXMT(to bottle: NexonBottle) throws {
         try updateSettings(at: bottle.directory.appendingPathComponent("cxbottle.conf"), edit: configurationSelectingDXMT)
     }
+
+    // DXMT parses semicolon-separated lines and matches the section against
+    // the process basename. Never cap Nexon, CEF or another title in the bottle.
+    static func limitGameFrames(in environment: inout [String: String], bottle: NexonBottle) {
+        guard environment["DXMT_CONFIG"] == nil, environment["DXMT_CONFIG_FILE"] == nil,
+              !FileManager.default.fileExists(atPath: bottle.taiwanGameExecutable
+                .deletingLastPathComponent().appendingPathComponent("dxmt.conf").path),
+              let settings = try? String(contentsOf: bottle.directory.appendingPathComponent("cxbottle.conf"), encoding: .utf8),
+              !settings.localizedCaseInsensitiveContains("DXMT_CONFIG") else { return }
+        environment["DXMT_CONFIG"] = "[MabinogiMobile.exe];d3d11.preferredMaxFrameRate=30"
+    }
 }
 
 enum BottleMediaFoundation {
@@ -713,36 +724,24 @@ enum BottleProcessMemory {
         return Data(bytes)
     }
 
-    /// Returns true when the file is patched after this call.
-    @discardableResult
-    static func patchKernelBase(in directory: URL) throws -> Bool {
+    // Only the selected bottle needs a persistent backup. ZhuyinRuntime
+    // prepares Wine's builtin DLL separately in its disposable staging tree.
+    static func apply(to bottle: NexonBottle) throws {
+        let directory = bottle.windowsSystem32
+        try bottle.requireContainedDirectory(directory)
         let fm = FileManager.default
         let target = directory.appendingPathComponent("kernelbase.dll")
-        guard fm.fileExists(atPath: target.path) else { return false }
+        guard fm.fileExists(atPath: target.path) else { return }
+        // A link to a builtin belongs to Wine, not to this bottle.
+        let type = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard type.isRegularFile == true, type.isSymbolicLink == false else { return }
         let image = try Data(contentsOf: target)
-        if isPatched(image) { return true }
-        guard let patched = patchedImage(image) else { return false }
+        guard !isPatched(image), let patched = patchedImage(image) else { return }
         let backup = directory.appendingPathComponent(backupName)
         if !fm.fileExists(atPath: backup.path) {
             try fm.copyItem(at: target, to: backup)
         }
         try patched.write(to: target, options: .atomic)
-        return true
-    }
-
-    static func wineBuiltinDirectory(wine: URL) -> URL {
-        wine.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("lib/wine/x86_64-windows", isDirectory: true)
-    }
-
-    static func apply(to bottle: NexonBottle, wine: URL?) throws {
-        try patchKernelBase(in: bottle.windowsSystem32)
-        if let wine {
-            let builtins = wineBuiltinDirectory(wine: wine)
-            if FileManager.default.fileExists(atPath: builtins.path) {
-                try patchKernelBase(in: builtins)
-            }
-        }
     }
 }
 
@@ -875,9 +874,9 @@ enum Launcher {
         try BottleMediaFoundation.apply(to: bottle)
     }
 
-    static func configureProcessMemory(wine: URL, bottle: NexonBottle, url: String) throws {
+    static func configureProcessMemory(bottle: NexonBottle, url: String) throws {
         guard isTaiwanGameURL(url) else { return }
-        try BottleProcessMemory.apply(to: bottle, wine: wine)
+        try BottleProcessMemory.apply(to: bottle)
     }
 
     static func environment(bottle: NexonBottle, inherited: [String: String], taiwanVideoFix: Bool = false) -> [String: String] {
@@ -1308,7 +1307,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bundle = Bundle.main.bundleURL
-        if !AppLocation.isTemporary(bundle) {
+        // An isolated test launch must not enumerate its parent folder,
+        // clean up a different installation or update the app icon.
+        if !CommandLine.arguments.contains("--keep-handler"), !AppLocation.isTemporary(bundle) {
             AppUpdateInstaller.removeLeftovers(beside: bundle)
             AppLocation.retireUserCopy(current: bundle)
             OfficialIcon.ensure(for: bundle)
@@ -1738,9 +1739,9 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             return
         }
         do {
-            try Launcher.configureProcessMemory(wine: wine, bottle: bottle, url: url)
+            try Launcher.configureProcessMemory(bottle: bottle, url: url)
         } catch {
-            fail("無法套用其他玩家顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 與 CrossOver 的 Wine 目錄可寫入，再重新開啟。\n\n\(error.localizedDescription)")
+            fail("無法套用其他玩家顯示修正", "請確認容器「\(bottle.name)」的 windows\\system32 可寫入，再重新開啟。\n\n\(error.localizedDescription)")
             return
         }
         let playing = Launcher.isTaiwanGameURL(url)
@@ -1750,8 +1751,8 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                 launchWine = try ZhuyinRuntime.prepare(runtime)
             } catch {
                 let alert = NSAlert()
-                alert.messageText = "無法準備台服相容元件"
-                alert.informativeText = "請確認 Mac 有足夠的可用空間，或使用原本的 CrossOver 設定繼續。\n\n\(error.localizedDescription)"
+                alert.messageText = "無法建立啟動器專用的 Wine 副本"
+                alert.informativeText = "請確認 Mac 有足夠空間，且帳號可寫入「資源庫」中的 Caches 資料夾。若繼續使用原本的 CrossOver，其他玩家顯示等相容修正可能無法生效。\n\n\(error.localizedDescription)"
                 alert.addButton(withTitle: "繼續開啟遊戲")
                 alert.addButton(withTitle: "取消")
                 NSApp.activate(ignoringOtherApps: true)
@@ -1765,12 +1766,17 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         let id = UUID(), task = Process()
         task.executableURL = launchWine
         task.arguments = Launcher.arguments(bottle: bottle, url: url)
-        task.environment = Launcher.environment(
+        var environment = Launcher.environment(
             bottle: bottle,
             inherited: ProcessInfo.processInfo.environment,
             taiwanVideoFix: Launcher.isTaiwanGameURL(url))
+        if playing, UserDefaults.standard.bool(forKey: "LimitGameTo30FPS"),
+           BottleGraphics.supportsDXMT(wine: wine) {
+            BottleGraphics.limitGameFrames(in: &environment, bottle: bottle)
+        }
         // The same private driver also handles a browser login callback for this bottle.
-        task.environment?["MABINOGI_NEXON_MINIWINDOW"] = launchWine == wine ? nil : "1"
+        environment["MABINOGI_NEXON_MINIWINDOW"] = launchWine == wine ? nil : "1"
+        task.environment = environment
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         task.terminationHandler = { [weak self] finishedTask in
@@ -1897,7 +1903,6 @@ if CommandLine.arguments.contains("--restore-handler") {
 
 // A local test path that only modifies temporary fixtures.
 if CommandLine.arguments.contains("--self-test") {
-    testZhuyinRuntime()
     testGameExitTracker()
     precondition(Launcher.focusHelper != nil, "Missing MabinogiFocus.exe")
     let invalid = ["", "https://example.com", "nxl://play/1\n", "nxl://play/1\t", "nxl://play/1\u{7f}", "nxl:" + String(repeating: "a", count: 32_768)]
@@ -1989,6 +1994,24 @@ if CommandLine.arguments.contains("--self-test") {
         let expected = Data("[Bottle]\r\n\"Description\" = \"遊戲\"\r\n\"CX_GRAPHICS_BACKEND\" = \"outside\"\r\n[environmentvariables] ; comment\r\n\"WINEMSYNC\" = \"1\"\r\n\"CX_GRAPHICS_BACKEND\" = \"dxmt\" ; manual choice\r\n".utf8)
         try original.write(to: config)
         try original.write(to: otherConfig)
+        var capped = ["OTHER": "retained"]
+        BottleGraphics.limitGameFrames(in: &capped, bottle: bottle)
+        precondition(capped == ["OTHER": "retained", "DXMT_CONFIG": "[MabinogiMobile.exe];d3d11.preferredMaxFrameRate=30"])
+        for key in ["DXMT_CONFIG", "DXMT_CONFIG_FILE"] {
+            var custom = [key: "existing"]
+            BottleGraphics.limitGameFrames(in: &custom, bottle: bottle)
+            precondition(custom == [key: "existing"])
+        }
+        let userConfig = bottle.taiwanGameExecutable.deletingLastPathComponent().appendingPathComponent("dxmt.conf")
+        try Data().write(to: userConfig)
+        var unchanged = [String: String]()
+        BottleGraphics.limitGameFrames(in: &unchanged, bottle: bottle)
+        precondition(unchanged.isEmpty)
+        try FileManager.default.removeItem(at: userConfig)
+        try Data("DXMT_CONFIG_FILE = user.conf".utf8).write(to: config)
+        BottleGraphics.limitGameFrames(in: &unchanged, bottle: bottle)
+        precondition(unchanged.isEmpty)
+        try original.write(to: config)
         try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: config.path)
 
         let fixtureCrossOver = temporary.appendingPathComponent("CrossOver.app/Contents/SharedSupport/CrossOver")
@@ -2161,7 +2184,7 @@ if CommandLine.arguments.contains("--self-test") {
 
         let system32 = bottle.windowsSystem32
         try FileManager.default.createDirectory(at: system32, withIntermediateDirectories: true)
-        let builtinDirectory = BottleProcessMemory.wineBuiltinDirectory(wine: fixtureWine)
+        let builtinDirectory = fixtureCrossOver.appendingPathComponent("lib/wine/x86_64-windows")
         try FileManager.default.createDirectory(at: builtinDirectory, withIntermediateDirectories: true)
         for name in ["mfplat", "mfreadwrite"] {
             let stub = Data("original-\(name)".utf8)
@@ -2222,23 +2245,31 @@ if CommandLine.arguments.contains("--self-test") {
             Data(repeating: 0xcc, count: 32) + Data(repeating: 0x90, count: 0x40)
         let kernelBaseFile = system32.appendingPathComponent("kernelbase.dll")
         try kernelBase.write(to: kernelBaseFile)
-        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: "nxl://play/12345")
+        try Launcher.configureProcessMemory(bottle: bottle, url: "nxl://play/12345")
         let ignoredKernelBase = try Data(contentsOf: kernelBaseFile)
         precondition(ignoredKernelBase == kernelBase)
-        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureProcessMemory(bottle: bottle, url: Launcher.gameURL)
         let patchedKernelBase = try Data(contentsOf: kernelBaseFile)
         precondition(patchedKernelBase.count == kernelBase.count && BottleProcessMemory.isPatched(patchedKernelBase))
         precondition(patchedKernelBase[0x60 + 0x84] == 0xe9 && patchedKernelBase[0x180] == 0x83)
         let kernelBaseBackup = try Data(contentsOf: system32.appendingPathComponent(BottleProcessMemory.backupName))
         precondition(kernelBaseBackup == kernelBase)
-        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        testZhuyinRuntime(kernelBase: kernelBase, patchedKernelBase: patchedKernelBase)
+        try Launcher.configureProcessMemory(bottle: bottle, url: Launcher.gameURL)
         let repatchedKernelBase = try Data(contentsOf: kernelBaseFile)
         precondition(repatchedKernelBase == patchedKernelBase)
         let unknownKernelBase = Data(repeating: 0xcc, count: 0x400)
         try unknownKernelBase.write(to: kernelBaseFile)
-        try Launcher.configureProcessMemory(wine: fixtureWine, bottle: bottle, url: Launcher.gameURL)
+        try Launcher.configureProcessMemory(bottle: bottle, url: Launcher.gameURL)
         let untouchedKernelBase = try Data(contentsOf: kernelBaseFile)
         precondition(untouchedKernelBase == unknownKernelBase)
+        let outside = builtinDirectory.appendingPathComponent("kernelbase.dll")
+        try kernelBase.write(to: outside)
+        try FileManager.default.removeItem(at: kernelBaseFile)
+        try FileManager.default.createSymbolicLink(at: kernelBaseFile, withDestinationURL: outside)
+        try Launcher.configureProcessMemory(bottle: bottle, url: Launcher.gameURL)
+        precondition((try? Data(contentsOf: outside)) == kernelBase)
+        precondition(kernelBaseFile.resolvingSymlinksInPath() == outside.resolvingSymlinksInPath())
     } catch {
         fputs("FAIL: CrossOver bottle or DXMT configuration fixture\n", stderr)
         exit(1)
@@ -2278,7 +2309,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(AppRelease.plainNotes("## 更新內容\r\n\n\n- **修正** [說明](https://example.com) `x`\n\n") == "更新內容\n\n• 修正 說明 x")
     precondition(Launcher.appleScriptLiteral("/a \"b\"\\c") == "\"/a \\\"b\\\"\\\\c\"")
     precondition(!AppLocation.isTemporary(URL(fileURLWithPath: NSTemporaryDirectory())))
-    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, game focus helper, compatibility flags, automatic DXMT configuration, video clip recovery, bottle-local Media Foundation install and upgrade, process memory fix, release updates")
+    print("PASS: URL validation, bottle discovery and selection, name-based launch, argument boundaries, game focus helper, compatibility flags, automatic DXMT configuration, video clip recovery, bottle-local Media Foundation install and upgrade, process memory fix, private Wine with read-only source, release updates")
     exit(0)
 }
 if CommandLine.arguments.contains("--check") {

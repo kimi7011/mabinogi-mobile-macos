@@ -1,6 +1,51 @@
 import AppKit
 import Darwin
 
+enum GameWindowState {
+    typealias Window = (id: CGWindowID, onScreen: Bool)
+
+    static func mainWindow(_ pid: pid_t) -> Window? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
+        return mainWindow(pid, in: windows)
+    }
+
+    static func mainWindow(_ pid: pid_t, in windows: [[String: Any]]) -> Window? {
+        guard pid > 0 else { return nil }
+        var match: Window?
+        for window in windows where window[kCGWindowOwnerPID as String] as? pid_t == pid {
+            guard let layer = window[kCGWindowLayer as String] as? Int else { return nil }
+            guard layer == 0 else { continue }
+            guard let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let width = bounds["Width"] as? NSNumber, let height = bounds["Height"] as? NSNumber else { return nil }
+            guard width.doubleValue >= 640, height.doubleValue >= 360 else { continue }
+            guard match == nil, let id = window[kCGWindowNumber as String] as? CGWindowID,
+                  id != kCGNullWindowID else { return nil }
+            // Core Graphics omits this optional key for off-screen windows.
+            let flag = window[kCGWindowIsOnscreen as String]
+            guard flag == nil || flag is Bool else { return nil }
+            match = (id, flag as? Bool ?? false)
+        }
+        return match
+    }
+
+    static func minimized(_ pid: pid_t) -> Bool {
+        // Another Space or a missing window is not evidence of minimization.
+        // Do not request Accessibility access or read window titles.
+        guard AXIsProcessTrusted(), mainWindow(pid)?.onScreen == false else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        var list: CFTypeRef?, minimized: CFTypeRef?, owner: pid_t = 0
+        guard AXUIElementSetMessagingTimeout(app, 0.1) == .success,
+              AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &list) == .success,
+              let windows = list as? [AXUIElement], windows.count == 1, let window = windows.first,
+              AXUIElementGetPid(window, &owner) == .success, owner == pid,
+              AXUIElementSetMessagingTimeout(window, 0.1) == .success,
+              AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized) == .success
+        else { return false }
+        return minimized as? Bool == true
+    }
+}
+
 // An interactive client takes a shared lock on .interactive, then waits
 // for .reduced to be released before sending input. Only live locks count.
 struct GameSchedulingLocks {
@@ -45,6 +90,7 @@ final class GameBackgroundLoad {
     private var activation: NSObjectProtocol?
     private let locks: GameSchedulingLocks
     private var reservation: FileHandle?
+    private var nextDockCheck: (game: WatchedProcess, time: TimeInterval)?
 
     init(interval: UInt64, locks: GameSchedulingLocks, read: @escaping (WatchedProcess) -> Sample?,
          apply: @escaping (WatchedProcess, Bool) -> Bool) {
@@ -86,7 +132,9 @@ final class GameBackgroundLoad {
     }
 
     private static func setBackground(_ game: WatchedProcess, _ enabled: Bool) -> Bool {
-        if enabled && !isBackground(game) { return false }
+        if enabled {
+            guard let front = inForeground(game), !front || GameWindowState.minimized(game.pid) else { return false }
+        }
         // Revalidate after observation. Never undo a policy on a recycled PID.
         errno = 0
         guard let current = sample(game) else {
@@ -101,17 +149,30 @@ final class GameBackgroundLoad {
         return setpriority(PRIO_DARWIN_PROCESS, id_t(game.pid), enabled ? PRIO_DARWIN_BG : 0) == 0
     }
 
-    private static func isBackground(_ game: WatchedProcess) -> Bool {
+    private static func inForeground(_ game: WatchedProcess) -> Bool? {
         guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier > 0,
-              front.processIdentifier != game.pid,
               let app = NSRunningApplication(processIdentifier: game.pid),
-              app.executableURL?.lastPathComponent == "MabinogiMobile.exe" else { return false }
-        return !app.isActive && !app.isTerminated
+              !app.isTerminated,
+              app.executableURL?.lastPathComponent == "MabinogiMobile.exe" else { return nil }
+        return front.processIdentifier == game.pid || app.isActive
     }
 
-    func update(_ snapshot: GameExitSnapshot?) {
+    func update(_ snapshot: GameExitSnapshot?, now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                foreground: (WatchedProcess) -> Bool? = GameBackgroundLoad.inForeground,
+                minimized: (pid_t) -> Bool = GameWindowState.minimized) {
         guard let games = snapshot?.games, games.count == 1, let game = games.first,
-              Self.isBackground(game) else { reset(); return }
+              let front = foreground(game) else { reset(); return }
+        // A minimized game can remain the active application. Only cache negative
+        // results so a restore without an activation event is seen on the next tick.
+        if front {
+            if let nextDockCheck, nextDockCheck.game == game, now < nextDockCheck.time { reset(); return }
+            guard minimized(game.pid) else {
+                nextDockCheck = (game, now + 5)
+                reset()
+                return
+            }
+        }
+        nextDockCheck = nil
         observe(game)
     }
 
