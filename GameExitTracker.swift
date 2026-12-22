@@ -105,10 +105,10 @@ final class GameExitMonitor {
 
     deinit { stop() }
 
-    func start(reduceBackgroundLoad: Bool = false, onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
+    func start(backgroundMode: GameBackgroundLoad.Mode? = nil, onGame: @escaping () -> Void, onFinish: @escaping () -> Void) {
         // The run loop retains a repeating timer until it is invalidated.
         stop()
-        if reduceBackgroundLoad { backgroundLoad = GameBackgroundLoad() }
+        if let backgroundMode { backgroundLoad = GameBackgroundLoad(mode: backgroundMode) }
         if !UserDefaults.standard.bool(forKey: "DisableWindowServerWarning") { displayGuard = GameDisplayGuard() }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }

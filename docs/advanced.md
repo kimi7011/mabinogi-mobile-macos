@@ -12,6 +12,14 @@
 2. 在 CrossOver 選取**安裝瑪奇的容器**，按「結束所有應用程式」。這會一起關閉該容器內的程式。
 3. 從「應用程式」裡的「瑪奇 Mobile 啟動」重新開啟。
 
+## 重新登入 Mac 後出現 CrossOver 結束代碼 1
+
+Mac 桌面意外結束後，上一個登入階段的 Wine 可能仍在背景執行，新的 Nexon 卻已無法連上原本的同步服務（MSync）。遇到這種情況，從「瑪奇 Mobile 啟動」開啟遊戲時，啟動器會核對錯誤訊息和容器。確認是瑪奇專用容器、只剩上次登入的已知背景程序時，會關閉該容器的舊 Wine 服務，等程序退出後自動重試一次。
+
+升級啟動器後，即使新版已建立不同的 Wine 副本，仍會核對持有容器鎖的舊版副本。只有在啟動器的快取內，且 Wine 啟動程式、載入器和服務執行檔都與目前的 CrossOver 相符時，才會接受這份舊副本。
+
+代碼 1 也可能有其他原因。若仍有遊戲視窗、正在更新，或無法確認舊程序的身分，啟動器會保留現況。請先確認外接磁碟已掛載且允許存取，再依[上面的步驟](#按了啟動後沒有視窗)重開該容器。無須刪除容器或重裝遊戲。
+
 ## Nexon Launcher 開啟後是透明視窗
 
 先用「瑪奇 Mobile 啟動」開啟原本的容器，依提示重新開啟 Nexon。若正在下載或更新，選「稍後」。還是透明的話，照[上面的步驟](#按了啟動後沒有視窗)完整重開一次。
@@ -44,13 +52,32 @@
 | 其他玩家只剩名字或很慢才出現 | 確認遊戲裡的「其他玩家顯示」沒有調到最低，再從啟動器重開遊戲。 |
 | 商城白畫面、技能影片歪斜或宣傳影片空白 | 確認圖形設為 **DXMT**，用最新版啟動器[完整重開一次](#按了啟動後沒有視窗)。 |
 
+## 背景節能
+
+從 v0.1.40 起，背景節能預設開啟，已手動關閉的設定會保留。在支援的 CrossOver 26.3.0.39832 和 DXMT 環境，當所選容器只有一個台服遊戲程序，切到其他 App 約 15 秒後，啟動器會把背景畫面限制在約 30 FPS。只調整遊戲索取下一幀的時間，保留音訊和整個遊戲的正常排程。切回遊戲或啟動器退出時會解除背景限制。若另行啟用了[全程 30 FPS 選項](#掛機記憶體和發熱)，前景仍會沿用該設定。首次套用新版圖形元件時，請先正常退出遊戲和 Nexon Launcher，再從啟動器開啟。
+
+若縮到 Dock 後 macOS 仍把遊戲視為前景，只有在啟動器已具輔助使用權限，且能確認主視窗已最小化時才會降載。啟動器不會為此要求授權。支援協調排程的工具可在操作同一個遊戲時暫停背景節能。工具結束後會重新計時。
+
+若無法使用專用的圖形元件，啟動器會保留原有節能方式。只有在背景連續 15 秒沒有音訊輸出且平均使用至少 150% CPU 時，才降低遊戲的排程優先權。此時讀取檔案和新連線可能變慢。啟動器約每秒向 Core Audio 查詢遊戲程序是否正在輸出音訊，不錄音。遊戲開始輸出音訊或系統無法提供狀態時，會在下一次檢查恢復正常排程。遊戲靜音後仍可能維持音訊串流，此時也會暫停降載。
+
+要暫停背景節能，先正常退出遊戲和 Nexon，再在「終端機」執行需要的那一行。
+
+```sh
+# 只在這次開啟時暫停
+open -n "/Applications/瑪奇 Mobile 啟動.app" --args -ReduceBackgroundGameLoad NO
+# 從下次啟動起持續關閉
+defaults write io.github.kimi7011.mabinogi-mobile-macos ReduceBackgroundGameLoad -bool false
+# 清除手動選項，回到預設開啟
+defaults delete io.github.kimi7011.mabinogi-mobile-macos ReduceBackgroundGameLoad
+```
+
 ## 掛機、記憶體和發熱
 
 掛機時可先把遊戲縮到 Dock。單純切到其他 App，遊戲視窗仍可能持續顯示。若「活動監視器 → 記憶體」的壓力持續偏高，請正常退出遊戲。縮小視窗未必會釋放先前累積的用量。
 
 遊戲主視窗顯示在螢幕上時，啟動器約每分鐘在本機讀取一次 WindowServer 的 `top MEM`。若用量達 4 GiB，最近約 5 分鐘增加至少 1 GiB，且中段前後各增加至少 128 MiB，這次遊戲會提醒一次。視窗離開螢幕、程序更換或取樣中斷會重新計算。這是整個桌面的數值，其他 App 也會影響結果。提醒不會自動縮小視窗或退出遊戲，也不會儲存、上傳讀值。
 
-若想降低遊戲顯示時的負載，可以選擇限制為 30 FPS，動作可能較不流暢。先正常退出遊戲，等下載完成後結束 Nexon Launcher，再執行下方指令。設定只針對該次 Nexon 啟動的台服瑪奇，沿用已在執行的 Nexon 時，會沿用它啟動時的設定。要回到原本的幀率，請退出兩者後照平常方式開啟。
+若在前景也想降低負載，可以選擇全程限制為 30 FPS，動作可能較不流暢。先正常退出遊戲，等下載完成後結束 Nexon Launcher，再執行下方指令。設定只針對該次 Nexon 啟動的台服瑪奇，沿用已在執行的 Nexon 時，會沿用它啟動時的設定。要回到原本的幀率，請退出兩者後照平常方式開啟。
 
 ```sh
 open -n "/Applications/瑪奇 Mobile 啟動.app" --args -LimitGameTo30FPS YES
@@ -81,13 +108,7 @@ open -n "/Applications/瑪奇 Mobile 啟動.app" --args --choose-bottle
 open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-zhuyin
 # 這次暫停 Enter 焦點修正
 open -n "/Applications/瑪奇 Mobile 啟動.app" --args --no-focus-recovery
-# 這次開啟背景節能
-open -n "/Applications/瑪奇 Mobile 啟動.app" --args -ReduceBackgroundGameLoad YES
 ```
-
-背景節能預設關閉。只有一個遊戲程序時，切到其他 App 後，若遊戲在 15 秒內平均使用至少 150% CPU，啟動器會降低遊戲的排程優先權。切回遊戲就會恢復。若縮到 Dock 後 macOS 仍把遊戲視為前景，只有在啟動器已具輔助使用權限，且能確認主視窗已最小化時才會降載。啟動器不會為此要求授權。背景畫面可能比較不流暢，讀取檔案和新連線也可能變慢。下次正常開啟就會沿用預設設定。
-
-支援協調排程的工具可在操作同一個遊戲時暫停背景節能。工具結束後會重新計算 15 秒的 CPU 用量。
 
 啟動器會透過開機項目設定全機的 TCP 收送緩衝區。執行 `sysctl -n net.inet.tcp.sendspace net.inet.tcp.recvspace` 可以確認數值，預設各為 `1300000`。
 
@@ -122,7 +143,11 @@ python3 test.py 'dist/瑪奇 Mobile 啟動.app'
 2. 建置 App 與 DMG。首次建置需連線取得上述原始碼。
 
    ```sh
-   out="$(mktemp -d)"; MABINOGI_DMG_PATH="$out/release" bash build.sh "$out"
+   out="$(mktemp -d)"
+   mkdir -p "$out/release"
+   IME_SOURCE_OUTPUT="$out/release/Mabinogi-Wine-IME-source.tar.gz" \
+       MABINOGI_DMG_PATH="$out/release" bash build.sh "$out"
+   (cd "$out/release" && shasum -a 256 MabinogiMobileMac.dmg Mabinogi-Wine-IME-source.tar.gz > SHA256SUMS.txt)
    ```
 
 3. 在 GitHub 建立 Release，標籤必須是 `v` 加上同一個版本號（例如 `v0.1.34`），不要勾選 pre-release。上傳安裝用的 `MabinogiMobileMac.dmg` 與 `SHA256SUMS.txt`，檔名不可更改。另附本版 Wine 相容元件的 `Mabinogi-Wine-IME-source.tar.gz`。Release 說明會顯示在使用者的更新視窗。

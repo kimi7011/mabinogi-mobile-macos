@@ -4,6 +4,8 @@
 
 還原視窗時，台服遊戲原本的外框尺寸若與 macOS 內容區和目前的視窗邊框吻合，會沿用這個尺寸，避免每次從 Dock 還原都少一截。這項修正隨 `winemac.so` 一起建置，只作用於台服主程式的 Unity 一般視窗。
 
+背景節能也使用 `winemac.so`。`crossover-26.3-frames.patch` 在 `WineMetalLayer` 取得下一幀前，檢查啟動器是否持有這個遊戲程序專屬的 `.reduced` 排他鎖。檔名與 `GameSchedulingLocks` 共用 PID 和程序啟動時間。持鎖時，僅讓要求畫面的執行緒等到距離上一幀約 1/30 秒。釋放鎖後，下一次檢查即恢復正常。殘留檔案及操作工具的共用鎖都不會觸發限幀。
+
 影片解碼器可能同時列出多種可用格式。影片修正讓 Wine 等格式確認後才讀取影格資訊，避免觸發 `gst_video_info_from_caps` 的檢查。只會在 CrossOver 26.3.0.39832 且原始元件校驗值相符時，替換啟動器本機副本裡的 `winegstreamer.so`。
 
 從專案根目錄執行 `bash input/zhuyin/build.sh` 會下載並核對原始碼、套用修正，然後將 `imm32.dll`、`winemac.so` 和 `winegstreamer.so` 放在 `Support/ime`。若已下載官方壓縮檔，可將 `CROSSOVER_SOURCE_ARCHIVE` 設成其完整路徑。

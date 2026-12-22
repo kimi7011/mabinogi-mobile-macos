@@ -1,0 +1,72 @@
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -24,0 +25,5 @@
++#include <fcntl.h>
++#include <libproc.h>
++#include <time.h>
++#include <unistd.h>
++
+@@ -37,0 +43,24 @@
++/* Only the launcher's exclusive .reduced lock requests pacing. A stale
++ * file, a shared lock held by an interactive client or a dead launcher
++ * must never keep the game limited. Match GameSchedulingLocks exactly. */
++static const char *mabinogi_frame_lock(void)
++{
++    static dispatch_once_t once;
++    static char path[PATH_MAX];
++    dispatch_once(&once, ^{
++        struct proc_bsdinfo info;
++        char temp[PATH_MAX];
++        size_t length;
++        int count;
++
++        if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
++            strcmp(info.pbi_name, "MabinogiMobile.exe")) return;
++        length = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
++        if (!length || length > sizeof(temp)) return;
++        count = snprintf(path, sizeof(path), "%s/mabi-%d-%llu-%llu.reduced", temp, getpid(),
++                         info.pbi_start_tvsec, info.pbi_start_tvusec);
++        if (count < 0 || count >= sizeof(path)) path[0] = 0;
++    });
++    return path;
++}
++
+@@ -38,0 +68,4 @@
++{
++    uint64_t mabinogiNextProbe;
++    uint64_t mabinogiLastFrame;
++}
+@@ -39,0 +73,28 @@
++    - (void) mabinogiPaceDrawable
++    {
++        const char *path = mabinogi_frame_lock();
++        if (!path[0]) return;
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (now < __atomic_load_n(&mabinogiNextProbe, __ATOMIC_RELAXED)) return;
++
++        int fd = open(path, O_RDONLY | O_NONBLOCK | O_SHLOCK | O_NOFOLLOW | O_CLOEXEC);
++        if (fd >= 0 || errno != EWOULDBLOCK)
++        {
++            if (fd >= 0) close(fd);
++            __atomic_store_n(&mabinogiNextProbe, now + 250000000, __ATOMIC_RELAXED);
++            return;
++        }
++
++        /* Only pace the caller obtaining a drawable, never the audio mixer.
++         * Check for release on every limited frame. Never build up sleep debt. */
++        const uint64_t interval = NSEC_PER_SEC / 30;
++        uint64_t previous = __atomic_load_n(&mabinogiLastFrame, __ATOMIC_RELAXED);
++        if (now >= previous && now - previous < interval)
++        {
++            struct timespec delay = {0, interval - (now - previous)};
++            nanosleep(&delay, NULL);
++            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        }
++        __atomic_store_n(&mabinogiLastFrame, now, __ATOMIC_RELAXED);
++    }
++
+@@ -44,0 +106,4 @@
++        int saved_errno = errno;
++        [self mabinogiPaceDrawable];
++        errno = saved_errno;
++

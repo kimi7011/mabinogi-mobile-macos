@@ -6,7 +6,7 @@ out="${1:-$here/../../Support/ime}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 media="$here/../../media"
-fixes=("$here"/{wine-11-ime,crossover-26.3-ime,crossover-26.3-dock,crossover-26.3-restore}.patch "$media/crossover-26.3-gstreamer.patch")
+fixes=("$here"/{wine-11-ime,crossover-26.3-ime,crossover-26.3-dock,crossover-26.3-restore,crossover-26.3-frames}.patch "$media/crossover-26.3-gstreamer.patch")
 inputs="$(cat "$0" "$media/gstreamer-sdk.sh" "${fixes[@]}" | shasum -a 256)"
 if [[ -z "${IME_SOURCE_OUTPUT:-}" && -f "$out/inputs" && "$(<"$out/inputs")" == "$inputs" ]] &&
    (cd "$out" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1); then exit 0; fi

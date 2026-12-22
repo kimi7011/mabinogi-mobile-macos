@@ -24,6 +24,22 @@ private func testPrivateKernelBase(wine: URL, cache: URL, original: Data, patche
     let launched = try ZhuyinRuntime.prepare(install)
     precondition(launched == install.wine && launched != wine && install.ready())
     precondition((try? Data(contentsOf: copy)) == patched)
+    let oldServer = install.target.appendingPathComponent("bin/wineserver").resolvingSymlinksInPath()
+    func acceptsOldRuntime() -> Bool {
+        ZhuyinRuntime.previousWine(forServer: oldServer, matching: wine, in: cache)?.resolvingSymlinksInPath().path ==
+            launched.resolvingSymlinksInPath().path
+    }
+    precondition(acceptsOldRuntime())
+    precondition(ZhuyinRuntime.previousWine(forServer: oldServer, matching: wine, in: cache.appendingPathComponent("other")) == nil)
+    for name in ["bin/wineserver", "bin/wine", "lib/wine/x86_64-unix/wine"] {
+        let file = install.target.appendingPathComponent(name)
+        let data = try Data(contentsOf: file)
+        try Data("changed".utf8).write(to: file, options: .atomic)
+        precondition(!acceptsOldRuntime())
+        try data.write(to: file, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+    }
+    precondition(acceptsOldRuntime())
     // Keep the patch signature intact while corrupting a different byte.
     var corrupt = patched
     corrupt[0] ^= 1
@@ -81,7 +97,10 @@ func testZhuyinRuntime(kernelBase: Data, patchedKernelBase: Data) {
                 "CFBundleVersion": build], format: .xml, options: 0)
             try data.write(to: info)
         }
-        for name in ["bin/wine", "lib/wine/x86_64-unix/wine", "lib/wine/x86_64-windows/kernelbase.dll", relative] {
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("bin").path,
+                                  withDestinationPath: "CrossOver-Hosted Application")
+        try fm.createDirectory(at: root.appendingPathComponent("CrossOver-Hosted Application"), withIntermediateDirectories: true)
+        for name in ["bin/wine", "bin/wineserver", "lib/wine/x86_64-unix/wine", "lib/wine/x86_64-windows/kernelbase.dll", relative] {
             let file = root.appendingPathComponent(name)
             try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("fixture".utf8).write(to: file)
@@ -224,6 +243,15 @@ private func testGameWindowState() {
 }
 
 private func testGameBackgroundLoad() {
+    let suite = UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    precondition(GameBackgroundLoad.isEnabled(in: defaults))
+    defaults.set(false, forKey: "ReduceBackgroundGameLoad")
+    precondition(!GameBackgroundLoad.isEnabled(in: defaults))
+    defaults.set(true, forKey: "ReduceBackgroundGameLoad")
+    precondition(GameBackgroundLoad.isEnabled(in: defaults))
+
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -234,7 +262,12 @@ private func testGameBackgroundLoad() {
     var priority: Int32 = 31
     var changes: [Bool] = []
     var fail = false
-    var policy: GameBackgroundLoad? = GameBackgroundLoad(interval: 150, locks: locks, read: { _ in
+    var playing: Bool? = false
+    func audioOutput(_ pid: pid_t) -> Bool? {
+        precondition(pid == game.pid)
+        return playing
+    }
+    var policy: GameBackgroundLoad? = GameBackgroundLoad(interval: 150, locks: locks, audioOutput: audioOutput, read: { _ in
         .init(time: now, cpu: cpu, priority: priority)
     }, apply: { _, lower in
         changes.append(lower)
@@ -307,6 +340,38 @@ private func testGameBackgroundLoad() {
     advance(150, 225, reused)
     policy!.update(GameExitSnapshot(games: [game, reused], launchers: []))
     precondition(changes == [true, true, false])
+
+    // The game can start audio without being activated. Restore even if a
+    // prior attempt failed, then require a full quiet interval before lowering.
+    changes = []
+    advance(0, 0)
+    playing = true
+    advance(150, 400)
+    advance(150, 400)
+    playing = false
+    advance(1, 2)
+    advance(149, 400)
+    precondition(changes.isEmpty)
+    advance(1, 2)
+    precondition(changes == [true])
+    playing = true
+    fail = true
+    advance(1, 2)
+    precondition(probe() < 0 && errno == EWOULDBLOCK)
+    fail = false
+    advance(1, 2)
+    let released = probe()
+    precondition(released >= 0 && changes == [true, false, false])
+    close(released)
+    playing = false
+    advance(1, 2)
+    advance(150, 400)
+    playing = nil // HAL unavailable: restore and keep normal scheduling
+    advance(1, 2)
+    advance(150, 400)
+    advance(150, 400)
+    precondition(changes == [true, false, false, true, false])
+    playing = false
     changes = []
     fail = true
     advance(0, 0)
@@ -322,7 +387,7 @@ private func testGameBackgroundLoad() {
     // macOS can leave the game active throughout a minimize/restore cycle.
     changes = []
     var checks = 0
-    let dock = GameBackgroundLoad(interval: 15, locks: locks, read: { _ in
+    let dock = GameBackgroundLoad(interval: 15, locks: locks, audioOutput: audioOutput, read: { _ in
         .init(time: now, cpu: now * 2, priority: 31)
     }, apply: { _, lower in changes.append(lower); return true })
     func tick(_ time: UInt64, minimized: Bool, front: Bool? = true, target: WatchedProcess = game) {
@@ -356,6 +421,53 @@ private func testGameBackgroundLoad() {
     precondition(checks == previousChecks && changes.last == true)
     dock.activated(game.pid)
     precondition(changes.last == false)
+    changes = []
+    playing = true
+    tick(55, minimized: true)
+    tick(70, minimized: true)
+    precondition(changes.isEmpty)
+    playing = false
+    tick(71, minimized: true)
+    tick(86, minimized: true)
+    playing = true
+    tick(87, minimized: false, front: false)
+    precondition(changes == [true, false])
+
+    // The Metal path uses only the live reservation, even during audio
+    // playback or below the old process-wide CPU threshold.
+    let frames = GameBackgroundLoad(mode: .frameRate, interval: 15, locks: locks,
+        audioOutput: { _ in preconditionFailure("frame pacing must not require Core Audio") },
+        read: { _ in .init(time: now, cpu: now / 2, priority: 31) },
+        apply: { _, _ in preconditionFailure("frame pacing must not adjust process priority") })
+    func frameTick(_ t: UInt64, limited: Bool, front: Bool = false, mini: Bool = false) {
+        now = t
+        frames.update(GameExitSnapshot(games: [game], launchers: []), now: Double(t),
+                      foreground: { _ in front }, minimized: { _ in mini })
+        let fd = probe()
+        if limited { precondition(fd < 0 && errno == EWOULDBLOCK) }
+        else { precondition(fd >= 0); close(fd) }
+    }
+    frameTick(0, limited: false)
+    frameTick(14, limited: false)
+    frameTick(15, limited: true)
+    let request = open(locks.path(game, "interactive"), O_RDONLY | O_SHLOCK | O_NONBLOCK)
+    precondition(request >= 0)
+    frameTick(16, limited: false)
+    frameTick(31, limited: false)
+    close(request)
+    frameTick(32, limited: false)
+    frameTick(46, limited: false)
+    frameTick(47, limited: true)
+    frames.activated(game.pid)
+    frameTick(48, limited: false, front: true, mini: true)
+    frameTick(63, limited: true, front: true, mini: true)
+    frameTick(64, limited: false, front: true)
+    frameTick(65, limited: false)
+    frameTick(80, limited: true)
+    frames.update(nil)
+    let unlocked = probe()
+    precondition(unlocked >= 0)
+    close(unlocked)
 }
 
 private func testGameExitMonitorTimers() {
@@ -408,6 +520,7 @@ func testGameExitTracker() {
     testGameExitMonitorTimers()
     testGameExitSnapshotCache()
     testLegacyNexonInvocation()
+    testPreviousWineSession()
     let game = WatchedProcess(pid: 101, startSeconds: 100, startMicroseconds: 1)
     let replacement = WatchedProcess(pid: 102, startSeconds: 110, startMicroseconds: 1)
     let launcher = WatchedProcess(pid: 201, startSeconds: 90, startMicroseconds: 1)
@@ -491,6 +604,53 @@ func testGameExitTracker() {
     expect(&timeout, nil, at: 46, finished: true)
 }
 
+private func testPreviousWineSession() {
+    let bottle = NexonBottle(directory: URL(fileURLWithPath: "/fixture/Bottle"), programFiles: "Program Files (x86)")
+    let server = WatchedProcess(pid: 10, startSeconds: 100, startMicroseconds: 5)
+    let previous = PreviousWineSession(server: server, login: 200, inode: 0x1be2b8)
+    precondition(previous.predatesLogin(server))
+    for seconds: UInt64 in [0, 200, 201] {
+        precondition(!previous.predatesLogin(WatchedProcess(pid: 11, startSeconds: seconds, startMicroseconds: 0)))
+    }
+
+    let debug = "-all,err+sync"
+    precondition(Launcher.arguments(bottle: bottle, url: Launcher.gameURL, diagnoseSync: true).contains(debug))
+    precondition(!Launcher.arguments(bottle: bottle, url: Launcher.gameURL).contains(debug))
+    for url in ["nxl://login/callback", "nxl://play/59826?ticket=fixture", "nxl://play/other"] {
+        precondition(!Launcher.arguments(bottle: bottle, url: url, diagnoseSync: true).contains(debug))
+    }
+    func matches(_ output: String, status: Int32 = 1, reason: Process.TerminationReason = .exit) -> Bool {
+        guard let file = previous.diagnosticFile() else { preconditionFailure("Could not create anonymous diagnostic file") }
+        do { try file.write(contentsOf: Data(output.utf8)) } catch { preconditionFailure("Failed to write fixture") }
+        return previous.missingSyncService(status: status, reason: reason, diagnostics: file)
+    }
+    let error = "08ac:err:sync:msync_init Failed bootstrap_look_up for wine-1be2b8-msync"
+    precondition(matches("warning\n" + error + "\r\n"))
+    precondition(!matches(error, status: 0) && !matches(error, status: 2) && !matches(error, reason: .uncaughtSignal))
+    precondition(!matches("") && !matches("wine: permission denied"))
+    precondition(!matches(error.replacingOccurrences(of: "1be2b8", with: "1be2b9")))
+    precondition(!matches("unrelated " + error) && !matches(error + "-other"))
+    precondition(!matches(String(repeating: "x", count: 10000) + "\n" + error))
+
+    let wine = URL(fileURLWithPath: "/fixture/bin/wine")
+    var results = [NexonStartupRecovery.Result]()
+    func recovery(mayRestart: Bool) -> NexonStartupRecovery {
+        NexonStartupRecovery(bottle: bottle, wine: wine,
+                             processes: GameExitProcesses(bottle: bottle, wine: wine), mayRestart: mayRestart) {
+            results.append($0)
+        }
+    }
+    let cancelled = recovery(mayRestart: true)
+    cancelled.start()
+    cancelled.cancel()
+    cancelled.recoverDisconnectedSession(previous)
+    precondition(results.isEmpty)
+    let retry = recovery(mayRestart: false)
+    retry.recoverDisconnectedSession(previous)
+    retry.recoverDisconnectedSession(previous)
+    precondition(results == [.disconnected])
+}
+
 private func testLegacyNexonInvocation() {
     let bottle = NexonBottle(directory: URL(fileURLWithPath: "/fixture/Bottle"), programFiles: "Program Files (x86)")
     let legacy = [bottle.windowsClient, bottle.windowsFrontEnd, ""]
@@ -517,10 +677,10 @@ private func testLegacyNexonInvocation() {
     precondition(!matches(buffer(for: legacy, environment: ["WINEPREFIX=Bottle"])))
     precondition(!matches(buffer(for: compatible)))
     let play = [bottle.windowsClient] + Launcher.flags + ["--nxl=" + Launcher.gameURL, bottle.windowsFrontEnd, ""]
-    func startup(_ argv: [String]) -> NexonStartupMember? {
+    func startup(_ argv: [String], disconnected: Bool = false) -> NexonStartupMember? {
         buffer(for: argv, environment: ["WINEPREFIX=/fixture/Bottle", "--nxl=" + Launcher.gameURL]).withUnsafeBytes {
             guard let args = WineProcessArguments($0), args.winePrefix == "/fixture/Bottle" else { return nil }
-            return NexonStartupMember.classify(args, bottle: bottle)
+            return NexonStartupMember.classify(args, bottle: bottle, disconnected: disconnected)
         }
     }
     precondition(startup(play) == .play && startup(legacy) == .busy)
@@ -537,6 +697,17 @@ private func testLegacyNexonInvocation() {
         precondition(startup([program, ""]) == .busy)
     }
     precondition(startup([bottle.windowsClient, "--type=renderer", ""]) == .busy)
+    let console = #"C:\windows\system32\conhost.exe"#
+    for helper in [[bottle.windowsClient, "--type=renderer", ""], [bottle.windowsClient, "--type=utility", ""],
+                   [bottle.windowsRuntime, "123", "fixture", ""], [console, "--server", "0x10", "--headless", ""]] {
+        precondition(startup(helper) == .busy && startup(helper, disconnected: true) == .service)
+    }
+    for busy in [legacy, [gamePath, ""], ["MabinogiMobile.exe", ""], ["nexon_updater.exe", ""],
+                 [console, "--server", "0x10", ""], ["notepad.exe", ""],
+                 [bottle.windowsClient, "--type=renderer", "--nxl=nxl://login/callback", ""],
+                 [bottle.windowsClient, "--type=unknown", ""], [bottle.windowsClient, "--nxl=nxl://play/other", ""]] {
+        precondition(startup(busy, disconnected: true) == .busy)
+    }
     let explorer = #"C:\windows\system32\explorer.exe"#
     precondition(startup([explorer, "/desktop", ""]) == .service && startup([explorer, "C:\\", ""]) == .busy)
     let shutdown = ["wineboot.exe", "--end-session", "--shutdown", ""]

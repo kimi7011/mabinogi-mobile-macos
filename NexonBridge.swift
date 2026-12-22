@@ -84,7 +84,9 @@ struct NexonBottle {
         directory.appendingPathComponent("drive_c/\(programFiles)/Nexon/Nexon Launcher/bin/nexon_client")
     }
     var executable: URL { clientDirectory.appendingPathComponent("nexon_client.exe") }
-    private var windowsLauncherBin: String { "C:\\\(programFiles)\\Nexon\\Nexon Launcher\\bin" }
+    private var windowsLauncher: String { "C:\\\(programFiles)\\Nexon\\Nexon Launcher" }
+    private var windowsLauncherBin: String { windowsLauncher + "\\bin" }
+    var windowsRuntime: String { windowsLauncher + "\\nexon_runtime.exe" }
     var windowsClient: String { windowsLauncherBin + "\\nexon_client\\nexon_client.exe" }
     var windowsFrontEnd: String { windowsLauncherBin + "\\front_end" }
     var taiwanGameExecutable: URL {
@@ -823,9 +825,10 @@ enum Launcher {
         return url.scheme?.lowercased() == "nxl" && url.host?.lowercased() == "play" && url.path == "/59826"
     }
 
-    static func arguments(bottle: NexonBottle, url: String) -> [String] {
+    static func arguments(bottle: NexonBottle, url: String, diagnoseSync: Bool = false) -> [String] {
         // CrossOver uses the bottle name again when exporting macOS shortcuts.
-        return ["--bottle", bottle.name, "--scope", "private", "--no-wait", "--debugmsg", "-all", "--workdir",
+        let debug = diagnoseSync && url == gameURL ? "-all,err+sync" : "-all"
+        return ["--bottle", bottle.name, "--scope", "private", "--no-wait", "--debugmsg", debug, "--workdir",
                 bottle.clientDirectory.path, bottle.executable.path] + flags +
                ["--nxl=" + url, bottle.windowsFrontEnd]
     }
@@ -1288,6 +1291,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     private var clipRepairs: Set<URL> = []
     private var gameExitMonitor: GameExitMonitor?
     private var startupRecovery: NexonStartupRecovery?
+    private var playRequest: UUID?
     private var legacyRestart: UUID?
     private weak var legacyRestartAlertWindow: NSWindow?
     private weak var bottlePickerButton: NSButton?
@@ -1746,9 +1750,13 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         }
         let playing = Launcher.isTaiwanGameURL(url)
         var launchWine = wine
+        var backgroundMode = GameBackgroundLoad.Mode.priority
         if playing, let runtime = ZhuyinRuntime.installation(for: wine, useInput: !CommandLine.arguments.contains("--no-zhuyin")) {
             do {
                 launchWine = try ZhuyinRuntime.prepare(runtime)
+                if runtime.modules.contains(.dock), BottleGraphics.supportsDXMT(wine: wine) {
+                    backgroundMode = .frameRate
+                }
             } catch {
                 let alert = NSAlert()
                 alert.messageText = "無法建立啟動器專用的 Wine 副本"
@@ -1764,8 +1772,11 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
             launchWine = session.wine
         }
         let id = UUID(), task = Process()
+        let ordinaryPlay = url == Launcher.gameURL
+        let previous = ordinaryPlay ? GameExitProcesses.previousSession(in: bottle) : nil
+        let diagnostics = previous?.diagnosticFile()
         task.executableURL = launchWine
-        task.arguments = Launcher.arguments(bottle: bottle, url: url)
+        task.arguments = Launcher.arguments(bottle: bottle, url: url, diagnoseSync: diagnostics != nil)
         var environment = Launcher.environment(
             bottle: bottle,
             inherited: ProcessInfo.processInfo.environment,
@@ -1778,16 +1789,32 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
         environment["MABINOGI_NEXON_MINIWINDOW"] = launchWine == wine ? nil : "1"
         task.environment = environment
         task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
+        task.standardError = diagnostics ?? FileHandle.nullDevice
         task.terminationHandler = { [weak self] finishedTask in
             let status = finishedTask.terminationStatus
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.jobs.removeValue(forKey: id)
                 if status != 0, self.jobs.isEmpty {
-                    self.fail("CrossOver 無法啟動 Nexon", "請確認容器「\(bottle.name)」和容器所在的磁碟仍可存取，再重新開啟。\n\nCrossOver 結束代碼 \(status)")
+                    if ordinaryPlay {
+                        // A login callback, a new request or an observed game
+                        // supersedes the failed process, including late exits.
+                        guard self.playRequest == id else {
+                            self.terminateIfIdle()
+                            return
+                        }
+                        if let recovery = self.startupRecovery, let previous, let diagnostics,
+                           previous.missingSyncService(status: status, reason: finishedTask.terminationReason,
+                                                       diagnostics: diagnostics) {
+                            recovery.recoverDisconnectedSession(previous)
+                            return
+                        }
+                        self.cancelStartupRecovery()
+                    }
+                    self.fail("CrossOver 無法啟動 Nexon", "請確認容器「\(bottle.name)」和所在磁碟可存取。若剛重新登入 Mac，請等下載或更新完成後，在 CrossOver 選取此容器，按「結束所有應用程式」再重開。\n\nCrossOver 結束代碼 \(status)")
                     return
                 }
+                if status == 0, self.playRequest == id, diagnostics != nil { self.startupRecovery?.start() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     self.terminateIfIdle()
                 }
@@ -1809,7 +1836,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                 activeGameWine = (bottle.directory, launchWine)
                 let monitor = GameExitMonitor(bottle: bottle, wine: wine, alternateWine: launchWine)
                 gameExitMonitor = monitor
-                if url == Launcher.gameURL {
+                if ordinaryPlay {
                     let recovery = NexonStartupRecovery(bottle: bottle, wine: launchWine,
                                                         processes: monitor.processes, mayRestart: mayRestart) { [weak self] result in
                         guard let self else { return }
@@ -1822,13 +1849,18 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
                             self.runClient(wine: wine, bottle: bottle, url: Launcher.gameURL, mayRestart: false)
                         case .failed:
                             self.fail("Nexon Launcher 仍未開啟遊戲", "請在 CrossOver 選取「\(bottle.name)」容器，確認下載或更新完成後，按「結束所有應用程式」，再從「瑪奇 Mobile 啟動」開啟。")
+                        case .disconnected:
+                            self.fail("上次登入的 CrossOver 連線已失效", "無法安全重開「\(bottle.name)」容器。請先儲存工作，等下載或更新完成，再到 CrossOver 選取此容器，按「結束所有應用程式」後重新開啟瑪奇。\n\nCrossOver 結束代碼 1（MSync）")
                         }
                     }
+                    playRequest = id
                     startupRecovery = recovery
-                    recovery.start()
+                    // A previous login's helpers look busy to the ordinary
+                    // observer. Let Wine report its sync status first.
+                    if diagnostics == nil { recovery.start() }
                 }
-                monitor.start(reduceBackgroundLoad: UserDefaults.standard.bool(forKey: "ReduceBackgroundGameLoad"),
-                              onGame: { [weak self] in
+                let reduceLoad = GameBackgroundLoad.isEnabled()
+                monitor.start(backgroundMode: reduceLoad ? backgroundMode : nil, onGame: { [weak self] in
                     self?.cancelStartupRecovery()
                     if ZhuyinRuntime.supportedSource(for: wine) != nil {
                         Launcher.startFocusRecovery(wine: launchWine, bottle: bottle)
@@ -1846,6 +1878,7 @@ final class NexonBridge: NSObject, NSApplicationDelegate {
     }
 
     private func cancelStartupRecovery() {
+        playRequest = nil
         startupRecovery?.cancel()
         startupRecovery = nil
     }

@@ -100,6 +100,32 @@ enum ZhuyinRuntime {
         return source.root
     }
 
+    // Changing a patched module gives the next release a different cache key.
+    // Only inspect the tree of the server that actually holds the prefix lock.
+    static func previousWine(forServer server: URL, matching wine: URL, in cache: URL = cache) -> URL? {
+        let root = server.deletingLastPathComponent().deletingLastPathComponent()
+        let key = root.lastPathComponent.utf8
+        var info = stat()
+        guard key.count == 64, key.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              root.deletingLastPathComponent().path == cache.resolvingSymlinksInPath().path,
+              server.path == root.appendingPathComponent("bin/wineserver").resolvingSymlinksInPath().path,
+              lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+              let source = crossOverSource(for: wine) else { return nil }
+        // CrossOver's bin is itself a link to "CrossOver-Hosted Application".
+        for path in ["bin/wineserver", "bin/wine", loader] {
+            let file = root.appendingPathComponent(path)
+            let original = source.root.appendingPathComponent(path).resolvingSymlinksInPath()
+            let resolved = file.resolvingSymlinksInPath()
+            guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+                  resolved.pathComponents.starts(with: root.pathComponents),
+                  resolved.pathComponents.dropFirst(root.pathComponents.count) ==
+                      original.pathComponents.dropFirst(source.root.pathComponents.count),
+                  files.contentsEqual(atPath: file.path, andPath: original.path)
+            else { return nil }
+        }
+        return root.appendingPathComponent("bin/wine")
+    }
+
     // macOS can assign a new st_dev after a reboot or remount. Keep the
     // volume boundary without rebuilding an unchanged Wine tree each time.
     static func fileIdentity(_ s: stat, volumeUUID: String?) -> String {

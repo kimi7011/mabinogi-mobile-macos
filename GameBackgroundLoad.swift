@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import Darwin
 
 enum GameWindowState {
@@ -48,6 +49,8 @@ enum GameWindowState {
 
 // An interactive client takes a shared lock on .interactive, then waits
 // for .reduced to be released before sending input. Only live locks count.
+// WineMetalLayer also checks for an exclusive .reduced lock before pacing
+// the game's drawables. Keep the filename in sync with the driver patch.
 struct GameSchedulingLocks {
     let directory: URL
 
@@ -75,6 +78,13 @@ struct GameSchedulingLocks {
 // One game in the selected bottle. Use the monitor's existing tick, never a
 // process-name search. Both CPU time and mach_absolute_time are Mach ticks.
 final class GameBackgroundLoad {
+    enum Mode { case frameRate, priority }
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        let key = "ReduceBackgroundGameLoad"
+        return defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
+    }
+
     struct Sample {
         let time: UInt64
         let cpu: UInt64
@@ -82,7 +92,9 @@ final class GameBackgroundLoad {
     }
 
     private let read: (WatchedProcess) -> Sample?
-    private let apply: (WatchedProcess, Bool) -> Bool
+    private let audioOutput: (pid_t) -> Bool?
+    private let mode: Mode
+    private let applyPriority: (WatchedProcess, Bool) -> Bool
     private let interval: UInt64
     private var baseline: (game: WatchedProcess, sample: Sample)?
     private var lowered: WatchedProcess?
@@ -92,19 +104,23 @@ final class GameBackgroundLoad {
     private var reservation: FileHandle?
     private var nextDockCheck: (game: WatchedProcess, time: TimeInterval)?
 
-    init(interval: UInt64, locks: GameSchedulingLocks, read: @escaping (WatchedProcess) -> Sample?,
+    init(mode: Mode = .priority, interval: UInt64, locks: GameSchedulingLocks, audioOutput: @escaping (pid_t) -> Bool?,
+         read: @escaping (WatchedProcess) -> Sample?,
          apply: @escaping (WatchedProcess, Bool) -> Bool) {
+        self.mode = mode
         self.interval = interval
         self.locks = locks
+        self.audioOutput = audioOutput
         self.read = read
-        self.apply = apply
+        self.applyPriority = apply
     }
 
-    convenience init() {
+    convenience init(mode: Mode) {
         var scale = mach_timebase_info_data_t()
         mach_timebase_info(&scale)
-        self.init(interval: 15_000_000_000 * UInt64(scale.denom) / UInt64(scale.numer),
+        self.init(mode: mode, interval: 15_000_000_000 * UInt64(scale.denom) / UInt64(scale.numer),
                   locks: GameSchedulingLocks(directory: FileManager.default.temporaryDirectory),
+                  audioOutput: Self.audioOutputActive,
                   read: Self.sample, apply: Self.setBackground)
         activation = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -117,6 +133,29 @@ final class GameBackgroundLoad {
     deinit {
         if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
         reset()
+    }
+
+    // PRIO_DARWIN_BG applies to the whole Wine client, including audio callbacks.
+    // Query only this game's output state. A successful lookup with no HAL client
+    // means no output, whereas an unsupported property or failed read is unknown.
+    static func audioOutputActive(_ pid: pid_t) -> Bool? {
+        var query = pid
+        var client = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: client))
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        guard pid > 0,
+              AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                         UInt32(MemoryLayout<pid_t>.size), &query, &size, &client) == noErr,
+              size == MemoryLayout<AudioObjectID>.size else { return nil }
+        guard client != kAudioObjectUnknown else { return false }
+        var running: UInt32 = 0
+        size = UInt32(MemoryLayout.size(ofValue: running))
+        address.mSelector = kAudioProcessPropertyIsRunningOutput
+        guard AudioObjectGetPropertyData(client, &address, 0, nil, &size, &running) == noErr,
+              size == MemoryLayout<UInt32>.size, running <= 1 else { return nil }
+        return running == 1
     }
 
     private static func sample(_ game: WatchedProcess) -> Sample? {
@@ -183,7 +222,7 @@ final class GameBackgroundLoad {
     func reset() {
         baseline = nil
         guard let game = lowered else { return }
-        restorePending = !apply(game, false)
+        restorePending = mode == .priority && !applyPriority(game, false)
         if !restorePending {
             lowered = nil
             reservation = nil
@@ -191,9 +230,11 @@ final class GameBackgroundLoad {
     }
 
     func observe(_ game: WatchedProcess) {
-        let interactive = locks.interactive(game)
+        // A frame cap never changes the priority of the mixer. On runtimes
+        // without the driver, release the old priority policy on playback.
+        let protect = locks.interactive(game) || (mode == .priority && audioOutput(game.pid) != false)
         if let old = lowered {
-            if old == game && !restorePending && !interactive { return }
+            if old == game && !restorePending && !protect { return }
             if old != game && old.pid == game.pid {
                 lowered = nil
                 reservation = nil
@@ -201,17 +242,19 @@ final class GameBackgroundLoad {
             } else { reset() }
             guard lowered == nil else { return }
         }
-        if interactive { baseline = nil; return }
+        if protect { baseline = nil; return }
         guard let sample = read(game), sample.priority > 4 else { baseline = nil; return }
         guard let first = baseline, first.game == game, sample.time >= first.sample.time,
               sample.cpu >= first.sample.cpu else { baseline = (game, sample); return }
         let elapsed = sample.time - first.sample.time
         guard elapsed >= interval else { return }
         baseline = (game, sample)
-        // At least 1.5 busy cores over 15 seconds. Discard gaps and keep the
-        // policy until activation instead of oscillating as CPU usage drops.
-        if elapsed < interval * 2, sample.cpu - first.sample.cpu >= elapsed + elapsed / 2,
-           let held = locks.reserve(game), apply(game, true) {
+        // For the private driver the reservation itself is the signal. Even
+        // a mostly idle scene can be drawing 60+ frames per second. Retain
+        // the CPU threshold only for the process-wide fallback.
+        if elapsed < interval * 2,
+           mode == .frameRate || sample.cpu - first.sample.cpu >= elapsed + elapsed / 2,
+           let held = locks.reserve(game), mode == .frameRate || applyPriority(game, true) {
             reservation = held
             lowered = game
             baseline = nil

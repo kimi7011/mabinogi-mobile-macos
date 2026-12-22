@@ -49,8 +49,16 @@ struct WineProcessArguments {
         arguments.count == expected.count && zip(arguments, expected).allSatisfy { bytes[$0].elementsEqual($1.utf8) }
     }
 
+    func argument(_ index: Int, equals value: String) -> Bool {
+        arguments.indices.contains(index) && bytes[arguments[index]].elementsEqual(value.utf8)
+    }
+
     func runs(_ executable: String) -> Bool {
-        bytes[arguments[0]].elementsEqual(executable.utf8)
+        argument(0, equals: executable)
+    }
+
+    var hasNexonLink: Bool {
+        arguments.contains { bytes[$0].starts(with: "--nxl=".utf8) || bytes[$0].starts(with: "nxl:".utf8) }
     }
 
     var runsTaiwanGame: Bool {
@@ -404,10 +412,60 @@ struct GameExitProcesses {
 }
 
 extension GameExitProcesses {
+    private static func consoleLogin() -> UInt64? {
+        setutxent()
+        defer { endutxent() }
+        while let entry = getutxent()?.pointee {
+            guard entry.ut_type == USER_PROCESS, entry.ut_tv.tv_sec > 0,
+                  withUnsafeBytes(of: entry.ut_line, { $0.prefix { $0 != 0 }.elementsEqual("console".utf8) }),
+                  withUnsafeBytes(of: entry.ut_user, { $0.prefix { $0 != 0 }.elementsEqual(NSUserName().utf8) })
+            else { continue }
+            return UInt64(entry.ut_tv.tv_sec)
+        }
+        return nil
+    }
+
+    // Ask the kernel who holds Wine's prefix lock. An old file alone says
+    // nothing about whether a server is still alive. Never remove it.
+    static func previousSession(in bottle: NexonBottle) -> PreviousWineSession? {
+        var info = stat()
+        guard stat(bottle.directory.path, &info) == 0, info.st_ino != 0 else { return nil }
+        let key = "\(String(info.st_dev, radix: 16))-\(String(info.st_ino, radix: 16))"
+        let fd = open("/tmp/.wine-\(getuid())/server-\(key)/lock", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var owner = flock()
+        owner.l_type = Int16(F_WRLCK)
+        owner.l_whence = Int16(SEEK_SET)
+        guard fcntl(fd, F_GETLK, &owner) == 0, owner.l_type == F_WRLCK, owner.l_pid > 1,
+              case let .running(uid, server) = status(of: owner.l_pid), uid == getuid(),
+              let login = consoleLogin(), server.startSeconds > 0, server.startSeconds < login else { return nil }
+        return PreviousWineSession(server: server, login: login, inode: info.st_ino)
+    }
+
     // A Wine process can be blocked before mapping its Windows EXE or registering
     // with Launch Services. Identify it by the native loader and its Wine prefix.
-    func startupSnapshot() -> NexonStartupSnapshot? {
+    func startupSnapshot(disconnected session: PreviousWineSession? = nil) -> NexonStartupSnapshot? {
+        if let session {
+            guard isCurrent(session.server), let server = Self.hostExecutable(of: session.server.pid),
+                  let file = Self.regularFileIdentity(server) else { return nil }
+            if !serverFiles.contains(file) {
+                // An upgrade can leave the previous private Wine tree in use.
+                // Scope its loader identities to this disconnected scan only.
+                guard Self.previousSession(in: bottle) == session,
+                      let previous = ZhuyinRuntime.previousWine(forServer: server, matching: wineEntry) else { return nil }
+                return GameExitProcesses(bottle: bottle, wine: wineEntry, alternateWine: previous)
+                    .scanStartupSnapshot(disconnected: session)
+            }
+        }
+        return scanStartupSnapshot(disconnected: session)
+    }
+
+    private func scanStartupSnapshot(disconnected session: PreviousWineSession?) -> NexonStartupSnapshot? {
         guard isDedicatedGameBottle(), let pids = Self.userPIDs() else { return nil }
+        if session != nil {
+            guard let current = snapshot(), current.games.isEmpty, current.launchers.isEmpty else { return nil }
+        }
         var result = NexonStartupSnapshot()
         for pid in pids {
             guard let host = Self.hostExecutable(of: pid) else { continue }
@@ -425,24 +483,36 @@ extension GameExitProcesses {
                     return .server
                 }
                 guard isWineHost(host) else { return .busy }
-                return NexonStartupMember.classify(args, bottle: bottle)
+                return NexonStartupMember.classify(args, bottle: bottle, disconnected: session != nil)
             }
             if hasExited(identity) { continue }
+            if let session, member != .elsewhere {
+                guard session.predatesLogin(identity) else { return nil }
+            }
             switch member {
-            case .elsewhere, .service: continue
+            case .elsewhere: continue
+            case .service: break
             case .server:
                 guard result.server == nil else { return nil }
                 result.server = identity
+                continue
             case .play:
                 guard Self.workingDirectory(of: pid)?.path == Self.canonical(bottle.clientDirectory).path,
-                      let cpu = Self.cpuTime(of: pid), isCurrent(identity) else { return nil }
-                result.clients[identity] = cpu
+                      isCurrent(identity) else { return nil }
+                if session == nil {
+                    guard let cpu = Self.cpuTime(of: pid) else { return nil }
+                    result.clients[identity] = cpu
+                }
             case .busy, nil: return nil
             }
+            // Disconnected processes can still consume CPU, even with no
+            // desktop. Track all of them by identity until they exit.
+            if session != nil { result.disconnectedClients.insert(identity) }
         }
+        if let session, result.server != session.server { return nil }
         guard result.clients.isEmpty || result.server != nil else { return nil }
-        if !result.clients.isEmpty {
-            let owners = Set(result.clients.keys.map(\.pid))
+        if !result.clients.isEmpty || !result.disconnectedClients.isEmpty {
+            let owners = Set(result.clients.keys.map(\.pid)).union(result.disconnectedClients.map(\.pid))
             // Include minimized, hidden and other-Space windows. Only metadata is read.
             guard let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
                     as? [[String: Any]], !windows.contains(where: {
@@ -451,6 +521,16 @@ extension GameExitProcesses {
                     }) else { return nil }
         }
         return result
+    }
+
+    func endDisconnectedSession(_ session: PreviousWineSession, matching sample: NexonStartupSnapshot) -> Bool {
+        // wineboot also needs the missing MSync service. Address just the
+        // revalidated server, never a replacement picked by bottle name.
+        guard startupSnapshot(disconnected: session) == sample,
+              Self.previousSession(in: bottle) == session, isCurrent(session.server) else { return false }
+        // SIGINT lets wineserver shut down its Windows processes. SIGTERM
+        // can leave the clients blocked even after the server has exited.
+        return kill(session.server.pid, SIGINT) == 0
     }
 
     private static func userPIDs() -> [pid_t]? {
